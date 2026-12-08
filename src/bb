@@ -80,6 +80,8 @@ ALLOW_FILE=$CONF_DIR/allow.list
 MANUAL_FILE=$CONF_DIR/manual.list
 LISTS_D=$CONF_DIR/lists.d
 DHT_NODES_FILE=$CONF_DIR/dht.nodes
+DHT_SOURCES_FILE=$CONF_DIR/dht.sources
+DHT_SEEN=$STATE_DIR/dht.seen
 CACHE_DIR=$STATE_DIR/lists
 DHT_CACHE=$STATE_DIR/dht.list
 AWK_NET=$SHARE_DIR/net.awk
@@ -239,8 +241,9 @@ cfg_defaults() {
 		[integrations]=auto [guard_interval]=300 [confirm_timeout]=60
 		[flow_rate_limit]=1000 [iface]='' [ports_mode]=all [ports]=''
 		[list_max_size]=268435456 [resolve_max]=5000 [resolve_budget]=120 [dpi]=no
+		[dht_interval]=6h [dht_keep]=7d [learn]=yes [learn_ttl]=6h [sig_match]=no [fanout_threshold]=0
 		[notify_enabled]=no
-		[notify_events]='mode_changed,guard_restored,list_update_failed,list_rejected,service_failed,rate_limit'
+		[notify_events]='mode_changed,guard_restored,list_update_failed,list_rejected,service_failed,rate_limit,dht_stale,p2p_suspect'
 		[notify_dedup]=30m [notify_rate_limit]=20 [notify_queue_ttl]=24h [notify_queue_max]=200
 		[notify_allow]=yes [notify_proxy]='' [notify_lang]=''
 		[k8s_pod_cidr]='' [k8s_service_cidr]=''
@@ -276,9 +279,9 @@ cfg_valid() { # key value
 		backend) [[ -z $v || $v == iptables || $v == nft ]] ;;
 		install_backend) [[ $v == iptables || $v == nft ]] ;;
 		mode) [[ $v == monitor || $v == block ]] ;;
-		ipv6 | strip_private | dpi | notify_enabled | notify_allow) [[ $v == yes || $v == no ]] ;;
+		ipv6 | strip_private | dpi | learn | sig_match | notify_enabled | notify_allow) [[ $v == yes || $v == no ]] ;;
 		notify_events) notify_events_valid "$v" ;;
-		notify_dedup | notify_queue_ttl) dur2sec "$v" >/dev/null ;;
+		notify_dedup | notify_queue_ttl | dht_interval | dht_keep | learn_ttl) dur2sec "$v" >/dev/null ;;
 		notify_rate_limit | notify_queue_max) is_uint "$v" && ((v >= 1)) ;;
 		notify_proxy) [[ -z $v || $v =~ ^(https?|socks5h?)://[^[:space:]\"\\]+$ ]] ;;
 		notify_lang) [[ -z $v || $v == en || $v == ru ]] ;;
@@ -286,6 +289,7 @@ cfg_valid() { # key value
 		list_maxelem | flow_maxelem | flow_dedup | max_event_size | confirm_timeout | flow_rate_limit | list_max_size | resolve_max | resolve_budget)
 			is_uint "$v" && ((v >= 1)) ;;
 		flow_ttl | guard_interval) dur2sec "$v" >/dev/null ;;
+		fanout_threshold) is_uint "$v" && ((v <= 100000)) ;;
 		min_list_ratio) is_uint "$v" && ((v <= 100)) ;;
 		integrations) integrations_valid "$v" ;;
 		k8s_pod_cidr | k8s_service_cidr) cidr_list_valid "$v" ;;
@@ -490,7 +494,8 @@ ipt_set_args() { # kind fam [count]
 		allow | internal) printf 'hash:net family %s maxelem 65536 hashsize 1024\n' "$f" ;;
 		manual) printf 'hash:net family %s maxelem 65536 hashsize 1024 timeout 0\n' "$f" ;;
 		list) printf 'hash:net family %s maxelem %s hashsize %s\n' "$f" "${CFG[list_maxelem]}" "$(ipt_hashsize "$count")" ;;
-		dht) printf 'hash:ip,port family %s maxelem 65536 hashsize 1024\n' "$f" ;;
+		dht) printf 'hash:ip,port family %s maxelem %s hashsize %s\n' "$f" "${CFG[list_maxelem]}" "$(ipt_hashsize "$count")" ;;
+		learn) printf 'hash:ip,port family %s maxelem %s hashsize 1024 timeout %s\n' "$f" "${CFG[flow_maxelem]}" "$(dur2sec "${CFG[learn_ttl]}")" ;;
 		flow_src | flow_dst)
 			printf 'hash:ip,port,ip family %s maxelem %s hashsize 1024 timeout %s\n' "$f" "${CFG[flow_maxelem]}" "$(dur2sec "${CFG[flow_ttl]}")" ;;
 	esac
@@ -519,7 +524,7 @@ ipt_init() {
 	local f kind name
 	ipt_flow_upgrade
 	for f in $(fw_families); do
-		for kind in allow internal manual list dht flow_src flow_dst; do
+		for kind in allow internal manual list dht learn flow_src flow_dst; do
 			name=$(ipt_set "$kind" "$f")
 			# shellcheck disable=SC2046
 			ipset create -exist "$name" $(ipt_set_args "$kind" "$f") 2>/dev/null ||
@@ -548,6 +553,43 @@ ipt_port_match() { # multiport expression for the DHT rule, or nothing
 	esac
 }
 
+# Signature matching (sig_match=yes): the first packets of a flow, matched on their payload.
+# Every signature jumps to a small chain of its own, so that the expensive payload match runs once;
+# in block mode the chain records the flow (and the remote node) and drops, in monitor mode it counts.
+IPT_SIG_CHAINS="BB_SIG_DQ BB_SIG_DR BB_SIG_TR BB_SIG_BT"
+ipt_sig_cat() { case $1 in BB_SIG_TR) printf 'sigtrk\n' ;; BB_SIG_BT) printf 'sigbt\n' ;; *) printf 'sigdht\n' ;; esac; }
+
+ipt_sig_chain_rules() { # chain fam
+	local c=$1 f=$2 cat ttl lttl
+	cat=$(ipt_sig_cat "$c")
+	ttl=$(dur2sec "${CFG[flow_ttl]}") lttl=$(dur2sec "${CFG[learn_ttl]}")
+	if [[ ${CFG[mode]} == block ]]; then
+		printf -- '-A %s -j SET --add-set bb_flow_src%s src,src,dst --exist --timeout %s\n' "$c" "$f" "$ttl"
+		printf -- '-A %s -j SET --add-set bb_flow_dst%s dst,dst,src --exist --timeout %s\n' "$c" "$f" "$ttl"
+		case $c in
+			BB_SIG_DQ | BB_SIG_TR) printf -- '-A %s -j SET --add-set bb_learn%s dst,dst --exist --timeout %s\n' "$c" "$f" "$lttl" ;;
+			BB_SIG_DR) printf -- '-A %s -j SET --add-set bb_learn%s src,src --exist --timeout %s\n' "$c" "$f" "$lttl" ;;
+		esac
+		printf -- '-A %s -m comment --comment "bb:%s" -j DROP\n' "$c" "$cat"
+	else
+		printf -- '-A %s -m comment --comment "bb:%s"\n' "$c" "$cat"
+		printf -- '-A %s -m limit --limit 10/second --limit-burst 20 -j LOG --log-prefix "bb: %s "\n' "$c" "$cat"
+		printf -- '-A %s -j RETURN\n' "$c"
+	fi
+}
+
+ipt_sig_rules() { # fam: the jump rules (only with sig_match=yes) and the chains' own rules
+	local f=$1 c udp=28 tcp=40 ex='-m multiport ! --ports 53,80,443,853'
+	for c in $IPT_SIG_CHAINS; do printf -- ':%s - [0:0]\n-F %s\n' "$c" "$c"; done
+	[[ ${CFG[sig_match]} == yes ]] || return 0
+	[[ $f == 6 ]] && udp=48 tcp=60
+	printf -- '-A BB_FILTER -p udp %s -m string --algo bm --from %d --to %d --hex-string "|64313a6164323a696432303a|" -j BB_SIG_DQ\n' "$ex" "$udp" "$((udp + 12))"
+	printf -- '-A BB_FILTER -p udp %s -m string --algo bm --from %d --to %d --hex-string "|64313a7264323a696432303a|" -j BB_SIG_DR\n' "$ex" "$udp" "$((udp + 12))"
+	printf -- '-A BB_FILTER -p udp %s -m string --algo bm --from %d --to %d --hex-string "|0000041727101980|" -j BB_SIG_TR\n' "$ex" "$udp" "$((udp + 8))"
+	printf -- '-A BB_FILTER -p tcp %s -m string --algo bm --from %d --to %d --hex-string "|13426974546f7272656e742070726f746f636f6c|" -j BB_SIG_BT\n' "$ex" "$tcp" "$((tcp + 40))"
+	for c in $IPT_SIG_CHAINS; do ipt_sig_chain_rules "$c" "$f"; done
+}
+
 ipt_rules() { # fam -> iptables-restore input (one atomic transaction)
 	local f=$1 d mp
 	printf '*raw\n:BB_FILTER - [0:0]\n-F BB_FILTER\n'
@@ -565,6 +607,11 @@ ipt_rules() { # fam -> iptables-restore input (one atomic transaction)
 	# ports must belong to flows between the same two hosts (ipset has no four-field type)
 	ipt_emit flow "-m set --match-set bb_flow_src$f src,src,dst -m set --match-set bb_flow_dst$f dst,dst,src"
 	ipt_emit flow "-m set --match-set bb_flow_src$f dst,dst,src -m set --match-set bb_flow_dst$f src,src,dst"
+	for d in dst src; do
+		ipt_emit learn "-p udp -m set --match-set bb_learn$f $d,$d"
+		ipt_emit learn "-p tcp -m set --match-set bb_learn$f $d,$d"
+	done
+	ipt_sig_rules "$f"
 	printf 'COMMIT\n'
 }
 
@@ -622,6 +669,7 @@ ipt_remove() {
 			while "$bin" -w -t raw -D "$hook" -j BB_FILTER 2>/dev/null; do :; done
 		done
 		"$bin" -w -t raw -F BB_FILTER 2>/dev/null
+		for s in $IPT_SIG_CHAINS; do "$bin" -w -t raw -F "$s" 2>/dev/null; "$bin" -w -t raw -X "$s" 2>/dev/null; done
 		"$bin" -w -t raw -X BB_FILTER 2>/dev/null
 	done
 	if have ipset; then
@@ -649,7 +697,8 @@ ipt_rollback() { # dir: put the chains back as they were
 		if [[ -s $d/${bin}.save ]] && grep -q '^:BB_FILTER' "$d/${bin}.save"; then
 			{
 				printf '*raw\n:BB_FILTER - [0:0]\n-F BB_FILTER\n'
-				grep '^-A BB_FILTER ' "$d/${bin}.save"
+				sed -n 's/^:\(BB_SIG_[A-Z]*\) .*/:\1 - [0:0]\n-F \1/p' "$d/${bin}.save"
+				grep -E '^-A BB_(FILTER|SIG_[A-Z]+) ' "$d/${bin}.save"
 				printf 'COMMIT\n'
 			} | "${bin}-restore" --noflush -w 2>/dev/null
 		fi
@@ -696,7 +745,7 @@ ipt_flow_add() { # fam src sport dst dport proto ttl
 ipt_status() {
 	local f bin kind name n
 	for f in $(fw_families); do
-		for kind in allow internal manual list dht flow_src flow_dst; do
+		for kind in allow internal manual list dht learn flow_src flow_dst; do
 			name=$(ipt_set "$kind" "$f")
 			n=$(ipset list -t "$name" 2>/dev/null | awk -F': ' '/^Number of entries/ { print $2 }')
 			printf 'set %s %s\n' "${kind}${f}" "${n:--}"
@@ -704,7 +753,7 @@ ipt_status() {
 	done
 	for f in $(fw_families); do
 		bin=$(ipt_bin "$f")
-		"$bin" -w -t raw -L BB_FILTER -nvx 2>/dev/null
+		"$bin" -w -t raw -L -nvx 2>/dev/null
 	done | awk '
 		match($0, /bb:[a-z]+/) { c = substr($0, RSTART + 3, RLENGTH - 3); p[c] += $1; b[c] += $2 }
 		END { for (c in p) printf "counter %s %d %d\n", c, p[c], b[c] }'
@@ -755,10 +804,12 @@ nft_structure() { # idempotent definition of table, sets and chains
 		printf 'add set inet bb manual%s { type %s; flags interval,timeout; auto-merge; }\n' "$f" "$a"
 		printf 'add set inet bb list%s { type %s; flags interval; auto-merge; }\n' "$f" "$a"
 		printf 'add set inet bb dht%s { type %s . inet_service; }\n' "$f" "$a"
+		printf 'add set inet bb learn%s { type %s . inet_proto . inet_service; flags timeout; timeout %ss; size %s; }\n' \
+			"$f" "$a" "$(dur2sec "${CFG[learn_ttl]}")" "${CFG[flow_maxelem]}"
 		printf 'add set inet bb flow%s { type %s . inet_service . %s . inet_service; flags timeout; timeout %ss; size %s; }\n' \
 			"$f" "$a" "$a" "$(dur2sec "${CFG[flow_ttl]}")" "${CFG[flow_maxelem]}"
 	done
-	printf 'add chain inet bb bb_main\nadd chain inet bb bb_dht\n'
+	printf 'add chain inet bb bb_main\nadd chain inet bb bb_dht\nadd chain inet bb bb_sig\n'
 	printf 'add chain inet bb prerouting { type filter hook prerouting priority %s; policy accept; }\n' "${CFG[hook_priority]}"
 	printf 'add chain inet bb output { type filter hook output priority %s; policy accept; }\n' "${CFG[hook_priority]}"
 }
@@ -797,6 +848,37 @@ nft_dht_chain() {
 	esac
 }
 
+# Signature rules (sig_match=yes), one chain for both families. In block mode a match records the
+# flow (and the remote node) in the live sets and drops; in monitor mode it only counts and logs.
+nft_sig_emit() { # category family match [learn-direction: d|s|""]
+	local cat=$1 f=$2 m=$3 ld=${4:-} ip=ip nf=ipv4 learn=""
+	[[ $f == 6 ]] && ip=ip6 nf=ipv6
+	m="meta nfproto $nf $m"
+	if [[ ${CFG[mode]} == block ]]; then
+		[[ $ld == d ]] && learn="add @learn$f { $ip daddr . meta l4proto . th dport }"
+		[[ $ld == s ]] && learn="add @learn$f { $ip saddr . meta l4proto . th sport }"
+		printf 'add rule inet bb bb_sig %s update @flow%s { %s saddr . th sport . %s daddr . th dport } %s counter drop comment "bb:%s"\n' \
+			"$m" "$f" "$ip" "$ip" "$learn" "$cat"
+	else
+		nft_emit "$cat" "$m" bb_sig
+	fi
+}
+
+nft_sig_chain() {
+	local f
+	printf 'flush chain inet bb bb_sig\n'
+	[[ ${CFG[sig_match]} == yes ]] || return 0
+	printf 'add rule inet bb bb_sig meta l4proto { tcp, udp } th sport { 53, 80, 443, 853 } return\n'
+	printf 'add rule inet bb bb_sig meta l4proto { tcp, udp } th dport { 53, 80, 443, 853 } return\n'
+	for f in $(fw_families); do
+		nft_sig_emit sigdht "$f" "meta l4proto udp @th,64,96 0x64313a6164323a696432303a" d
+		nft_sig_emit sigdht "$f" "meta l4proto udp @th,64,96 0x64313a7264323a696432303a" s
+		nft_sig_emit sigtrk "$f" "meta l4proto udp udp length 24 @th,64,64 0x0000041727101980 @th,128,32 0x00000000" d
+		nft_sig_emit sigbt "$f" "meta l4proto tcp @th,160,128 0x13426974546f7272656e742070726f74"
+		nft_sig_emit sigbt "$f" "meta l4proto tcp @th,256,128 0x13426974546f7272656e742070726f74"
+	done
+}
+
 nft_rules() {
 	local f ip dir
 	nft_structure
@@ -818,7 +900,10 @@ nft_rules() {
 		printf 'add rule inet bb bb_main %s saddr . udp sport @dht%s jump bb_dht\n' "$ip" "$f"
 		nft_emit flow "meta l4proto { tcp, udp } $ip saddr . th sport . $ip daddr . th dport @flow$f"
 		nft_emit flow "meta l4proto { tcp, udp } $ip daddr . th dport . $ip saddr . th sport @flow$f"
+		for dir in daddr saddr; do nft_emit learn "$ip $dir . meta l4proto . th ${dir/addr/port} @learn$f"; done
 	done
+	nft_sig_chain
+	[[ ${CFG[sig_match]} == yes ]] && printf 'add rule inet bb bb_main jump bb_sig\n'
 	printf 'flush chain inet bb prerouting\nadd rule inet bb prerouting jump bb_main\n'
 	printf 'flush chain inet bb output\nadd rule inet bb output jump bb_main\n'
 }
@@ -860,6 +945,10 @@ nft_elem() { # kind entry -> element expression
 		ip=${e%%,*}
 		port=${e##*:}
 		printf '%s . %s' "$ip" "$port"
+	elif [[ $1 == learn ]]; then # "ip,proto:port"
+		ip=${e%%,*}
+		port=${e#*,}
+		printf '%s . %s . %s' "$ip" "${port%%:*}" "${port##*:}"
 	else
 		printf '%s' "$e"
 	fi
@@ -905,7 +994,7 @@ nft_flow_add() { # fam src sport dst dport proto ttl
 nft_status() {
 	local f kind name n
 	for f in $(fw_families); do
-		for kind in allow internal manual list dht flow; do
+		for kind in allow internal manual list dht learn flow; do
 			name=$kind$f
 			n=$(nft list set inet bb "$name" 2>/dev/null) || { printf 'set %s -\n' "$name"; continue; }
 			n=$(printf '%s\n' "$n" | awk '
@@ -918,7 +1007,7 @@ nft_status() {
 			printf 'set %s %s\n' "$name" "${n:--}"
 		done
 	done
-	{ nft list chain inet bb bb_main; nft list chain inet bb bb_dht; } 2>/dev/null | awk '
+	{ nft list chain inet bb bb_main; nft list chain inet bb bb_dht; nft list chain inet bb bb_sig; } 2>/dev/null | awk '
 		/counter packets/ && match($0, /comment "bb:[a-z]+"/) {
 			c = substr($0, RSTART + 12, RLENGTH - 13)
 			split(substr($0, index($0, "counter packets")), a, " ")
@@ -1136,57 +1225,140 @@ dht_seed_nodes() {
 	  printf '%s\n' "$DHT_DEFAULT_NODES"; } | write_atomic "$DHT_NODES_FILE"
 }
 
-# Like the lists: dht_build resolves the names (network, no state touched), dht_commit checks and stores.
-dht_build() {
-	local line host port ips ip out strip=0
+dht_seed_sources() {
+	[[ -e $DHT_SOURCES_FILE ]] && return 0
+	mkdir -p -- "$CONF_DIR"
+	{ printf '# Remote DHT node lists, one per line: an https:// URL or file:///path.\n'               # bb-lint: ok
+	  printf '# Each list holds "ip:port" or "[ipv6]:port" lines (no host names). Updated with dht.nodes.\n'; } | write_atomic "$DHT_SOURCES_FILE"
+}
+
+# One "host:port" line of dht.nodes -> "ip,udp:port" records on stdout (names are resolved).
+dht_line_records() {
+	local line=$1 host port ips ip strip=0
 	[[ ${CFG[strip_private]} == yes ]] && strip=1
+	line=${line%%#*}
+	line=${line//[[:space:]]/}
+	[[ -n $line ]] || return 0
+	port=${line##*:}
+	host=${line%:*}
+	host=${host#[}
+	host=${host%]}
+	[[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { warn warn_dht_line "$line"; return 0; }
+	port=$((10#$port))
+	if [[ $host =~ ^[0-9A-Fa-f:.]+$ ]]; then
+		ips=$host
+	elif [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$ && ${#host} -le 253 ]]; then
+		ips=$(printf '%s\n' "$host" | resolve_hosts)
+	else
+		warn warn_dht_line "$line"; return 0
+	fi
+	# Private/special addresses (incl. IPv4-mapped IPv6) are dropped here.
+	while IFS=$'\t' read -r _ ip; do
+		[[ -n $ip ]] && printf '%s,udp:%s\n' "$ip" "$port"
+	done < <(printf '%s\n' "$ips" | awk -v strip=$strip -v minp4=0 -v minp6=0 -v hosts=0 -f "$AWK_NET")
+}
+
+# A remote node list: only literal "ip:port" lines are taken (nothing from the network is ever resolved),
+# in bulk. Output: "ip,udp:port" records. 0 ok, 1 failed, 2 too big.
+dht_source_records() { # type source
+	local raw=$TMPD/dht.src.raw rc strip=0
+	[[ ${CFG[strip_private]} == yes ]] && strip=1
+	fetch_source "$1" "$2" "$raw"
+	rc=$?
+	((rc == 0)) || return "$rc"
+	awk '{ sub(/#.*/, ""); gsub(/[ \t\r]/, ""); if ($0 == "") next
+	       p = $0; sub(/^.*:/, "", p); h = $0; sub(/:[^:]*$/, "", h); gsub(/^\[|\]$/, "", h)
+	       if (p !~ /^[0-9]+$/ || p + 0 < 1 || p + 0 > 65535 || h !~ /^[0-9A-Fa-f:.]+$/) next
+	       print h "\t" p + 0 }' "$raw" | head -n "${CFG[list_maxelem]}" >"$TMPD/dht.src.pairs"
+	rm -f -- "$raw"
+	cut -f1 "$TMPD/dht.src.pairs" | sort -u |
+		awk -v strip=$strip -v orig=1 -v minp4=0 -v minp6=0 -v hosts=0 -f "$AWK_NET" >"$TMPD/dht.src.canon"
+	awk -F'\t' 'NR == FNR { c[$3] = $2; next } ($1 in c) { print c[$1] ",udp:" $2 }' "$TMPD/dht.src.canon" "$TMPD/dht.src.pairs"
+}
+
+# The nodes of this run plus every node seen within dht_keep: the DNS answers for a bootstrap name
+# rotate, so the union over days covers what a single lookup never shows.
+dht_roll() { # current-file out-file; writes $TMPD/dht.seen.new
+	local now keep
+	now=$(date +%s)
+	keep=$(dur2sec "${CFG[dht_keep]}")
+	{
+		awk -v now="$now" '{ print $1, now }' "$1"
+		[[ -r $DHT_SEEN ]] && awk -v now="$now" -v keep="$keep" '$1 ~ /^[0-9A-Fa-f:.]+,udp:[0-9]+$/ && $2 ~ /^[0-9]+$/ && now - $2 <= keep { print $1, $2 }' "$DHT_SEEN"
+	} | awk '{ if (!($1 in t) || $2 > t[$1]) t[$1] = $2 } END { for (e in t) print e, t[e] }' | sort >"$TMPD/dht.seen.new"
+	awk '{ print $1 }' "$TMPD/dht.seen.new" >"$2"
+}
+
+# Like the lists: dht_build resolves the names and downloads the sources (network, no state touched),
+# dht_commit checks and stores.
+dht_build() {
+	local line n=0 type src cur=$TMPD/dht.cur rc
 	dht_seed_nodes
+	dht_seed_sources
 	mk_tmpdir
-	out=$TMPD/dht.new
-	: >"$out"
+	cur=$TMPD/dht.cur
+	: >"$cur"
+	while IFS= read -r line || [[ -n $line ]]; do dht_line_records "$line" >>"$cur"; done <"$DHT_NODES_FILE"
 	while IFS= read -r line || [[ -n $line ]]; do
 		line=${line%%#*}
 		line=${line//[[:space:]]/}
 		[[ -n $line ]] || continue
-		port=${line##*:}
-		host=${line%:*}
-		host=${host#[}
-		host=${host%]}
-		[[ $port =~ ^[0-9]{1,5}$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || { warn warn_dht_line "$line"; continue; }
-		port=$((10#$port))
-		if [[ $host =~ ^[0-9A-Fa-f:.]+$ ]]; then
-			ips=$host
-		elif [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9_.-]*[A-Za-z0-9])?$ && ${#host} -le 253 ]]; then
-			ips=$(printf '%s\n' "$host" | resolve_hosts)
-		else
-			warn warn_dht_line "$line"; continue
+		n=$((n + 1))
+		((n <= 20)) || { warn warn_dht_sources_max; break; }
+		case $line in
+			https://*) type=url src=$line ;;
+			file:///*) type=file src=${line#file://} ;;
+			*) warn warn_dht_source_bad "$line"; continue ;;
+		esac
+		dht_source_records "$type" "$src" >>"$cur"
+		rc=$?
+		if ((rc != 0)); then
+			warn warn_dht_source_fetch "$line"; log_event "list_update_failed name=dht reason=source"
 		fi
-		# Private/special addresses (incl. IPv4-mapped IPv6) are dropped here.
-		while IFS=$'\t' read -r _ ip; do
-			[[ -n $ip ]] && printf '%s,udp:%s\n' "$ip" "$port" >>"$out"
-		done < <(printf '%s\n' "$ips" | awk -v strip=$strip -v minp4=0 -v minp6=0 -v hosts=0 -f "$AWK_NET")
-	done <"$DHT_NODES_FILE"
-	sort -u -o "$out" "$out"
+	done <"$DHT_SOURCES_FILE"
+	sort -u -o "$cur" "$cur"
+	wc -l <"$cur" >"$TMPD/dht.curcount"
+	dht_roll "$cur" "$TMPD/dht.new"
 	return 0
 }
 
-# 0 updated, 2 rejected
+# 0 updated, 2 rejected. A run that found nothing new is refused even if older nodes are still remembered:
+# a silent outage must not look like a fresh update.
 dht_commit() {
-	local out=$TMPD/dht.new new prev ratio=${CFG[min_list_ratio]}
+	local out=$TMPD/dht.new new cur prev ratio=${CFG[min_list_ratio]}
 	new=$(wc -l <"$out")
+	cur=$(cat "$TMPD/dht.curcount" 2>/dev/null || printf 0)
 	prev=0
 	[[ -r $DHT_CACHE ]] && prev=$(wc -l <"$DHT_CACHE")
-	if ((new == 0)); then
+	if ((new == 0 || cur == 0)); then
 		warn warn_dht_empty; log_event "list_rejected name=dht reason=empty"; return 2
 	fi
 	if ((prev > 0 && new * 100 < prev * ratio)); then
 		warn warn_dht_shrunk "$prev" "$new"; log_event "list_rejected name=dht reason=shrunk"; return 2
 	fi
 	mkdir -p -- "$STATE_DIR"
+	mv -f -- "$TMPD/dht.seen.new" "$DHT_SEEN"
 	mv -f -- "$out" "$DHT_CACHE"
 	say dht_updated "$new"
 	log_event "list_updated name=dht entries=$new"
 	return 0
+}
+
+dht_age() { # seconds since the DHT cache was written; fails when there is none
+	local m
+	[[ -r $DHT_CACHE ]] || return 1
+	m=$(stat -c %Y -- "$DHT_CACHE" 2>/dev/null) || return 1
+	printf '%d\n' $(($(date +%s) - m))
+}
+
+# guard: no successful DHT update for two intervals raises dht_stale (notifications dedupe it)
+dht_stale_check() {
+	local age lim
+	age=$(dht_age) || return 0
+	lim=$((2 * $(dur2sec "${CFG[dht_interval]}")))
+	((age > lim)) || return 0
+	log_event "dht_stale age=$age"
+	return 1
 }
 
 dht_update() { dht_build && dht_commit; }
@@ -1281,6 +1453,7 @@ cmd_guard() {
 	notify_allow_refresh
 	integrations_refresh
 	listener_events_flush
+	dht_stale_check || true
 	notify_kick # retries queued messages and sends the "suppressed" summary
 	return 0
 }
@@ -1608,6 +1781,34 @@ cmd_status() {
 	while read -r kind a b c; do
 		[[ $kind == counter ]] && say status_counter_line "$a" "$b" "$c"
 	done < <(sort <<<"$out")
+	if a=$(dht_age); then say status_dht_age "$(fmt_secs "$a")" "$(fmt_secs "$(dur2sec "${CFG[dht_interval]}")")"; fi
+	return 0
+}
+
+# Which layer caught how much: the counters of every layer, the learned nodes and the DHT cache.
+cmd_stats() {
+	need_root; load_config require
+	fw_live || { say status_rules_absent; return 0; }
+	local out kind a b c layer learned=0 n age
+	local -A P=() B=()
+	out=$(fw_status)
+	while read -r kind a b c; do
+		case $kind in
+			counter) P[$a]=$b B[$a]=$c ;;
+			set) [[ $a == learn[46] && $b =~ ^[0-9]+$ ]] && learned=$((learned + b)) ;;
+		esac
+	done <<<"$out"
+	say stats_title
+	for layer in manual list dht learn sigdht sigtrk sigbt flow; do
+		say stats_layer "$(t "stats_l_$layer")" "${P[$layer]:-0}" "${B[$layer]:-0}"
+	done
+	say stats_learned "$learned" "${CFG[learn]}" "${CFG[learn_ttl]}"
+	if [[ -r $DHT_CACHE ]]; then
+		n=$(wc -l <"$DHT_CACHE")
+		age=$(dht_age) || age=0
+		say stats_dht "$n" "$(fmt_secs "$age")" "${CFG[dht_interval]}"
+	fi
+	say stats_sig "${CFG[sig_match]}" "${CFG[fanout_threshold]}"
 	return 0
 }
 
@@ -1717,7 +1918,7 @@ cmd___remove() {
 }
 
 # ---- notifications (tech.md section 9) ---------------------------------------------------
-NOTIFY_EVENTS_ALL="mode_changed guard_restored list_update_failed list_rejected service_failed rate_limit integration_changed manual_change digest install uninstall"
+NOTIFY_EVENTS_ALL="mode_changed guard_restored list_update_failed list_rejected service_failed rate_limit dht_stale p2p_suspect integration_changed manual_change digest install uninstall"
 declare -A NCFG=()
 
 notify_events_valid() { # comma list of known event ids (may be empty)
@@ -1857,6 +2058,8 @@ notify_compose() {
 				text=$(t ev_list_rejected "$(kv_get "$rest" name)" "$reason") ;;
 			service_failed) text=$(t ev_service_failed "$(kv_get "$rest" unit)") ;;
 			rate_limit) text=$(t ev_rate_limit) ;;
+			dht_stale) text=$(t ev_dht_stale) ;;
+			p2p_suspect) text=$(t ev_p2p_suspect) ;;
 			integration_changed) text=$(t ev_integration_changed) ;;
 			manual_change)
 				name=$(kv_get "$rest" op)
@@ -2471,7 +2674,7 @@ doctor_units() {
 		if systemctl is-enabled --quiet "$u" 2>/dev/null; then doc ok doc_unit_ok "$u"; else doc fail doc_unit_fail "$u"; fi
 	done
 	[[ ${CFG[backend]} == iptables ]] && { if systemctl is-enabled --quiet bb-sets.service 2>/dev/null; then doc ok doc_unit_ok bb-sets.service; else doc fail doc_unit_fail bb-sets.service; fi; }
-	for u in bb-guard.timer bb-update.timer; do
+	for u in bb-guard.timer bb-update.timer bb-dht.timer; do
 		systemctl is-active --quiet "$u" 2>/dev/null || doc warn doc_timer_warn "$u"
 	done
 }
@@ -2658,18 +2861,29 @@ cmd_log() {
 # Verified against nDPId 1.7: the 5-digit length INCLUDES the JSON's trailing newline.
 
 # jq reads raw lines, so a corrupt line is skipped instead of ending the stream.
+# Output lines: "F src dst" (a BitTorrent flow), "T fam ip,proto:port" (the server of a tracker-like host
+# name on a non-web port) and, with --argjson fanout true, "U fam src dst dport" (a flow nDPI could not name).
 LISTENER_JQ='
 def v4: type == "string" and test("^[0-9]{1,3}(\\.[0-9]{1,3}){3}$") and (split(".") | all(.[]; tonumber <= 255));
 def v6: type == "string" and test("^[0-9A-Fa-f:]{2,39}$") and contains(":");
 def port: type == "number" and . == floor and . >= 1 and . <= 65535;
+def web: . == 53 or . == 80 or . == 443 or . == 853 or . == 8080 or . == 8443;
 (try fromjson catch empty)
 | select(type == "object")
-| select(.flow_event_name == "detected" or .flow_event_name == "detection-update")
-| select((.ndpi | type) == "object" and (.ndpi.proto | type) == "string" and (.ndpi.proto | ascii_downcase | contains("bittorrent")))
 | select(.l4_proto == "tcp" or .l4_proto == "udp")
 | select((.src_port | port) and (.dst_port | port))
 | (if (.src_ip | v4) and (.dst_ip | v4) then "4" elif (.src_ip | v6) and (.dst_ip | v6) then "6" else empty end) as $f
-| "\($f) \(.src_ip),\(.l4_proto):\(.src_port) \(.dst_ip),\(.l4_proto):\(.dst_port)"'
+| (if (.ndpi | type) == "object" then .ndpi else {} end) as $n
+| if .flow_event_name == "detected" or .flow_event_name == "detection-update" then
+    ( (select(($n.proto | type) == "string" and ($n.proto | ascii_downcase | contains("bittorrent")))
+       | "\($f) \(.src_ip),\(.l4_proto):\(.src_port) \(.dst_ip),\(.l4_proto):\(.dst_port)"),
+      (select(($n.hostname | type) == "string"
+              and ($n.hostname | test("^(udp[-.]?)?(tracker|announce|opentracker|open\\.tracker)[0-9]*[.-]"; "i"))
+              and ((.dst_port | web) | not) and .dst_port >= 1024)
+       | "T \($f) \(.dst_ip),\(.l4_proto):\(.dst_port)") )
+  elif $fanout and (.flow_event_name == "not-detected" or .flow_event_name == "guessed") and .src_port >= 1024 and .dst_port >= 1024 then
+    "U \($f) \(.src_ip) \(.dst_ip) \(.dst_port)"
+  else empty end'
 
 # stdin: the nDPId stream. stdout: one JSON document per line. Any protocol violation ends the
 # connection (nDPId reconnects); nothing from the stream is ever executed or interpolated.
@@ -2703,10 +2917,49 @@ listener_frames() {
 	((rc == 0))
 }
 
+# A tracker-like host name on a non-web port: its server joins the learned set. Candidates go into TBATCH.
+listener_line_t() {
+	local line=$1 key now
+	[[ ${CFG[learn]} == yes ]] || return 0
+	[[ $line =~ ^T\ ([46])\ ([0-9A-Fa-f:.]+),(tcp|udp):([0-9]{1,5})$ ]] || return 0
+	[[ ${BASH_REMATCH[1]} == 6 ]] && ! ipv6_on && return 0
+	key="T ${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} ${BASH_REMATCH[4]}"
+	printf -v now '%(%s)T' -1
+	[[ -n ${SEEN[$key]+x} ]] && ((SEEN[$key] > now)) && return 0
+	((${#SEEN[@]} >= SEEN_MAX)) && SEEN=()
+	SEEN[$key]=$((now + 600))
+	TBATCH+=("${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]} $((10#${BASH_REMATCH[4]}))")
+}
+
+# Fan-out heuristic (opt-in, monitor only): one source reaching fanout_threshold different hosts within a
+# minute with flows nDPI could not classify looks like a swarm. Nothing is blocked: it is logged and notified.
+listener_line_u() {
+	local line=$1 now minute src
+	((${CFG[fanout_threshold]} > 0)) || return 0
+	[[ $line =~ ^U\ ([46])\ ([0-9A-Fa-f:.]+)\ ([0-9A-Fa-f:.]+)\ ([0-9]{1,5})$ ]] || return 0
+	src=${BASH_REMATCH[2]}
+	printf -v now '%(%s)T' -1
+	minute=$((now / 60))
+	if ((minute != FAN_MIN)); then FAN_MIN=$minute FAN_DST=() FAN_CNT=() FAN_HIT=(); fi
+	[[ -n ${FAN_DST["$src ${BASH_REMATCH[3]}"]+x} ]] && return 0
+	((${#FAN_DST[@]} >= 50000)) && return 0 # bounded memory
+	FAN_DST["$src ${BASH_REMATCH[3]}"]=1
+	FAN_CNT[$src]=$((${FAN_CNT[$src]:-0} + 1))
+	if ((FAN_CNT[$src] >= ${CFG[fanout_threshold]})) && [[ -z ${FAN_HIT[$src]+x} ]]; then
+		FAN_HIT[$src]=1
+		printf 'p2p_suspect %s %s\n' "$now" "$src" >>"$LISTENER_DIR/events"
+		log_event "p2p_suspect src=$src peers=${FAN_CNT[$src]}"
+	fi
+}
+
 # One validated candidate "fam sip proto sp dip dp" goes into BATCH unless it is a repeat or
 # the rate limit is exceeded (then the flow is dropped and rate_limit is raised once a minute).
 listener_line() {
 	local line=$1 fam sip sp dip dp proto p2 now key minute
+	case $line in
+		'T '*) listener_line_t "$line"; return 0 ;;
+		'U '*) listener_line_u "$line"; return 0 ;;
+	esac
 	[[ $line =~ ^([46])\ ([0-9A-Fa-f:.]+),(tcp|udp):([0-9]{1,5})\ ([0-9A-Fa-f:.]+),(tcp|udp):([0-9]{1,5})$ ]] || return 0
 	fam=${BASH_REMATCH[1]} sip=${BASH_REMATCH[2]} proto=${BASH_REMATCH[3]} sp=${BASH_REMATCH[4]}
 	dip=${BASH_REMATCH[5]} p2=${BASH_REMATCH[6]} dp=${BASH_REMATCH[7]}
@@ -2749,18 +3002,41 @@ flows_apply() { # file ttl
 	fi
 }
 
+# Learned nodes: "fam proto ip port" lines, added with their own (learn_ttl) timeout.
+learn_apply() { # file ttl
+	local file=$1 ttl=$2
+	[[ -s $file ]] || return 0
+	if [[ $FW == ipt ]]; then
+		awk -v t="$ttl" '{ print "add bb_learn" $1 " " $3 "," $2 ":" $4 " timeout " t }' "$file" | ipset restore -exist 2>/dev/null
+	else
+		awk -v t="$ttl" '
+			{ f = $1; buf[f] = buf[f] (n[f]++ ? ", " : "") $3 " . " $2 " . " $4 " timeout " t "s"
+			  if (n[f] == 500) { print "add element inet bb learn" f " { " buf[f] " }"; n[f] = 0; buf[f] = "" } }
+			END { for (f in buf) if (n[f]) print "add element inet bb learn" f " { " buf[f] " }" }' "$file" | nft -f - 2>/dev/null
+	fi
+}
+
+# Ports worth learning: not the well-known ones and not the usual ports of other services.
+learn_port_ok() {
+	case $1 in 1194 | 1723 | 3128 | 3389 | 3478 | 5060 | 5222 | 5228 | 5349 | 8000 | 8080 | 8443 | 8888 | 51820) return 1 ;; esac
+	(($1 >= 1024))
+}
+
 # Second validation, in bash/awk: canonical form, private and special ranges dropped, the
 # allowlist consulted in the kernel set (so it is always current), then one batched apply.
 listener_flush() {
-	((${#BATCH[@]})) || return 0
-	local entry f sip proto sp dip dp sc dc n=0 ttl f6 s6 d6
+	((${#BATCH[@]} + ${#TBATCH[@]})) || return 0
+	local entry f sip proto sp dip dp sc dc n=0 m=0 ttl f6 s6 d6
 	local -A CANON=() ALLOWED=()
 	mk_tmpdir
-	printf '%s\n' "${BATCH[@]}" | awk '{ print $2; print $5 }' |
-		awk -v strip=1 -v orig=1 -v minp4=0 -v minp6=0 -v hosts=0 -f "$AWK_NET" >"$TMPD/canon"
+	{
+		((${#BATCH[@]})) && printf '%s\n' "${BATCH[@]}" | awk '{ print $2; print $5 }'
+		((${#TBATCH[@]})) && printf '%s\n' "${TBATCH[@]}" | awk '{ print $2 }'
+	} | awk -v strip=1 -v orig=1 -v minp4=0 -v minp6=0 -v hosts=0 -f "$AWK_NET" >"$TMPD/canon"
 	while IFS=$'\t' read -r _ sc dc; do CANON[$dc]=$sc; done <"$TMPD/canon"
 	: >"$TMPD/flows"
-	for entry in "${BATCH[@]}"; do
+	: >"$TMPD/learn"
+	for entry in "${BATCH[@]+"${BATCH[@]}"}"; do
 		read -r f sip proto sp dip dp <<<"$entry"
 		sc=${CANON[$sip]:-} dc=${CANON[$dip]:-}
 		[[ -n $sc && -n $dc ]] || continue
@@ -2778,11 +3054,36 @@ listener_flush() {
 		[[ ${ALLOWED["$f $sc"]} == 0 && ${ALLOWED["$f $dc"]} == 0 ]] || continue
 		printf '%s %s %s %s %s %s\n' "$f" "$proto" "$sc" "$sp" "$dc" "$dp" >>"$TMPD/flows"
 		n=$((n + 1))
+		# The nodes of a detected flow are learned as well: swarm peers come back from other source ports.
+		# TCP: only the side that was connected to; UDP (DHT): both ends, a node answers from its own port.
+		if [[ ${CFG[learn]} == yes ]]; then
+			learn_port_ok "$dp" && printf '%s %s %s %s\n' "$f" "$proto" "$dc" "$dp" >>"$TMPD/learn"
+			[[ $proto == udp ]] && learn_port_ok "$sp" && printf '%s %s %s %s\n' "$f" "$proto" "$sc" "$sp" >>"$TMPD/learn"
+		fi
 	done
-	BATCH=()
-	((n > 0)) || return 0
-	ttl=$(dur2sec "${CFG[flow_ttl]}")
-	if flows_apply "$TMPD/flows" "$ttl"; then log_event "flows_added count=$n"; else log_event "flows_apply_failed count=$n"; fi
+	for entry in "${TBATCH[@]+"${TBATCH[@]}"}"; do
+		read -r f dip proto dp <<<"$entry"
+		dc=${CANON[$dip]:-}
+		[[ -n $dc ]] || continue
+		f6=0 d6=0
+		[[ $f == 6 ]] && f6=1
+		[[ $dc == *:* ]] && d6=1
+		((f6 == d6)) || continue
+		if [[ -z ${ALLOWED["$f $dc"]+x} ]]; then
+			if set_test allow "$f" "$dc"; then ALLOWED["$f $dc"]=1; else ALLOWED["$f $dc"]=0; fi
+		fi
+		[[ ${ALLOWED["$f $dc"]} == 0 ]] || continue
+		printf '%s %s %s %s\n' "$f" "$proto" "$dc" "$dp" >>"$TMPD/learn"
+	done
+	BATCH=() TBATCH=()
+	if ((n > 0)); then
+		ttl=$(dur2sec "${CFG[flow_ttl]}")
+		if flows_apply "$TMPD/flows" "$ttl"; then log_event "flows_added count=$n"; else log_event "flows_apply_failed count=$n"; fi
+	fi
+	m=$(sort -u "$TMPD/learn" | tee "$TMPD/learn.u" | wc -l)
+	if ((m > 0)); then
+		if learn_apply "$TMPD/learn.u" "$(dur2sec "${CFG[learn_ttl]}")"; then log_event "learn_added count=$m"; else log_event "learn_apply_failed count=$m"; fi
+	fi
 	return 0
 }
 
@@ -2791,14 +3092,16 @@ listener_apply() { # stdin: "fam src dst" lines from jq
 	local -A SEEN=()
 	SEEN_MAX=100000
 	[[ ${BB_TESTING:-} == 1 && ${BB_SEEN_MAX:-} =~ ^[0-9]+$ ]] && SEEN_MAX=$BB_SEEN_MAX # tests only
-	local -a BATCH=()
+	local -a BATCH=() TBATCH=()
+	local -A FAN_DST=() FAN_CNT=() FAN_HIT=()
+	local FAN_MIN=0
 	local CUR_MIN=0 MIN_COUNT=0 PAUSE_LOGGED=0
 	while true; do
 		IFS= read -r -t 3 line
 		rc=$?
 		if ((rc == 0)); then listener_line "$line"
 		elif ((rc <= 128)); then break; fi # EOF
-		if ((${#BATCH[@]} >= 500 || (${#BATCH[@]} > 0 && SECONDS - last >= 3))); then listener_flush; last=$SECONDS; fi
+		if ((${#BATCH[@]} + ${#TBATCH[@]} >= 500 || (${#BATCH[@]} + ${#TBATCH[@]} > 0 && SECONDS - last >= 3))); then listener_flush; last=$SECONDS; fi
 	done
 	listener_flush
 }
@@ -2811,19 +3114,23 @@ cmd___listener() {
 	CONF_FILE=$LISTENER_CONF
 	cfg_load || { log_event "listener_error reason=no_config"; exit 1; }
 	fw_select
-	listener_frames | jq -R -r --unbuffered "$LISTENER_JQ" | listener_apply
+	local fo=false
+	((CFG[fanout_threshold] > 0)) && fo=true
+	listener_frames | jq -R -r --unbuffered --argjson fanout "$fo" "$LISTENER_JQ" | listener_apply
 }
 
 # Root side: the listener cannot read the notification secrets, so it leaves a note and the
 # guard raises the notification. Only an exact, known line format is honoured.
 listener_events_flush() {
-	local f=$LISTENER_DIR/events line seen=0
+	local f=$LISTENER_DIR/events line seen=0 p2p=0
 	[[ -s $f ]] || return 0
 	while IFS= read -r line; do
 		[[ $line =~ ^rate_limit\ [0-9]{9,12}$ ]] && seen=1
+		[[ $line =~ ^p2p_suspect\ [0-9]{9,12}\ [0-9A-Fa-f:.]{2,45}$ ]] && p2p=1
 	done <"$f"
 	: >"$f"
 	((seen)) && log_event "rate_limit"
+	((p2p)) && log_event "p2p_suspect"
 	return 0
 }
 
@@ -3010,7 +3317,7 @@ listener_conf_write() {
 	install -d -m 0700 "$LISTENER_DIR"
 	{
 		printf '# generated by bb from bb.conf; read by the listener\n' # bb-lint: ok
-		for k in backend ipv6 flow_ttl flow_dedup flow_rate_limit max_event_size; do printf "%s='%s'\n" "$k" "${CFG[$k]}"; done
+		for k in backend ipv6 flow_ttl flow_dedup flow_rate_limit max_event_size learn learn_ttl fanout_threshold; do printf "%s='%s'\n" "$k" "${CFG[$k]}"; done
 	} | write_atomic "$LISTENER_CONF"
 	if getent group bb >/dev/null 2>&1; then
 		chgrp bb "$LISTENER_CONF" && chmod 0640 "$LISTENER_CONF"
@@ -3023,7 +3330,7 @@ listener_conf_write() {
 # ---- install / uninstall -------------------------------------------------------
 OS_FAMILY="" OS_ID=""
 PLAN_BACKEND="" PLAN_PKGS=""
-UNIT_NAMES="bb-sets.service bb-firewall.service bb-update.service bb-update.timer bb-guard.service bb-guard.timer bb-digest.service bb-digest.timer bb-notify-failure@.service bb-listener.socket bb-listener@.service bb-ndpid@.service bb-ndpid.service"
+UNIT_NAMES="bb-sets.service bb-firewall.service bb-update.service bb-update.timer bb-dht.service bb-dht.timer bb-guard.service bb-guard.timer bb-digest.service bb-digest.timer bb-notify-failure@.service bb-listener.socket bb-listener@.service bb-ndpid@.service bb-ndpid.service"
 
 os_info() { # sets OS_FAMILY (apt|dnf|unknown) and OS_ID
 	local line id="" like="" tok
@@ -3186,7 +3493,7 @@ ndpid_cmd() { # interface alias
 # One nDPId process watches one interface: the first one is bb-ndpid.service, every other one is an
 # instance of bb-ndpid@.service that belongs to it (PartOf), so that the one name starts and stops all.
 unit_text() { # name
-	local bin=$BIN_PATH wants="" guard onfail="OnFailure=bb-notify-failure@%n.service" ndpid ndpid_wants="" nif=1 i
+	local bin=$BIN_PATH wants="" guard dhts onfail="OnFailure=bb-notify-failure@%n.service" ndpid ndpid_wants="" nif=1 i
 	local -a ifs=()
 	mapfile -t ifs < <(iface_list)
 	((${#ifs[@]} > 0)) && nif=${#ifs[@]}
@@ -3194,6 +3501,7 @@ unit_text() { # name
 	[[ -z $ndpid_wants ]] || ndpid_wants="Wants=${ndpid_wants# }"
 	ndpid=$(ndpid_cmd "${ifs[0]:-lo}" bb)
 	guard=$(dur2sec "${CFG[guard_interval]}")
+	dhts=$(dur2sec "${CFG[dht_interval]}")
 	[[ ${CFG[backend]} == iptables ]] && wants="Wants=bb-sets.service"
 	case $1 in
 		bb-sets.service)
@@ -3258,6 +3566,36 @@ Description=bb: daily list update
 [Timer]
 OnCalendar=daily
 RandomizedDelaySec=1h
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+			;;
+		bb-dht.service)
+			cat <<EOF
+[Unit]
+Description=bb: refresh the DHT list
+$onfail
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$bin list update dht
+$HARDEN
+EOF
+			;;
+		bb-dht.timer)
+			cat <<EOF
+[Unit]
+Description=bb: periodic DHT list refresh
+
+[Timer]
+OnBootSec=15min
+OnUnitInactiveSec=${dhts}s
+RandomizedDelaySec=10min
+AccuracySec=1min
 Persistent=true
 
 [Install]
@@ -3438,6 +3776,7 @@ units_install() {
 	systemctl daemon-reload >/dev/null 2>&1 || true
 	digest_timer_sync
 	systemctl enable bb-firewall.service bb-update.timer bb-guard.timer >/dev/null 2>&1 || return 1
+	systemctl enable bb-dht.timer >/dev/null 2>&1 || return 1
 	[[ ${CFG[backend]} == iptables ]] && { systemctl enable bb-sets.service >/dev/null 2>&1 || return 1; }
 	if [[ ${CFG[dpi]} == yes ]]; then systemctl enable bb-listener.socket bb-ndpid.service >/dev/null 2>&1 || return 1; fi
 	# an interface that was taken out of the list must stop being inspected
@@ -3657,6 +3996,7 @@ cmd_install() {
 	exec 9>&-
 	if have_systemd; then
 		systemctl start bb-firewall.service bb-update.timer bb-guard.timer >/dev/null 2>&1 || warn warn_units_start
+		systemctl start bb-dht.timer >/dev/null 2>&1 || warn warn_units_start
 		((dpi)) && { systemctl start bb-listener.socket bb-ndpid.service >/dev/null 2>&1 || warn warn_units_start; }
 	fi
 	say inst_done
@@ -3814,6 +4154,7 @@ main() {
 		mode) cmd_mode "$@" ;;
 		lang) cmd_lang "$@" ;;
 		status) cmd_status "$@" ;;
+		stats) cmd_stats "$@" ;;
 		list) cmd_list "$@" ;;
 		__init-config) cmd___init_config "$@" ;;
 		__flow-add) cmd___flow_add "$@" ;;
