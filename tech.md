@@ -1,11 +1,12 @@
 # bb — a lightweight CLI blocker for BitTorrent, DHT and blocklists
 
-**Version: v2** (2026-11-05)
+**Version: v3** (2026-12-08)
 
 **Status: under development.** Progress is tracked per slice in section 17; intentional differences between the code and this text are in section 18.
 
 Changelog:
 
+- v3 (2026-12-08): section 19 (branches and releases) and section 20 (the changelog, which no longer has a file of its own); slice 11 (current DHT lists and wider detection) and its sections in 6.4, 7, 12, 15.
 - v2 (2026-11-05): section 17 rewritten as slices with a status that is checked against the tests; new section 18, the deviation register; `bb uninstall` removes everything `bb` installed or configured, including the packages it added (sections 10, 11, 13, 16); verified facts about the nDPId event stream (sections 6.4, 11).
 - v1: the first version of the specification.
 
@@ -85,6 +86,7 @@ The dynamic layer is attached last: the system is useful without it.
 | `bb` (bash) | installation, configuration, management, backend abstraction layer | on demand only |
 | sets + rules (iptables/ipset or nft) | blocking | in the kernel, minimal |
 | `bb-update.timer` | refresh of lists and DHT nodes | once a day |
+| `bb-dht.timer` | refresh of the DHT node list (S11) | every `dht_interval` (6 h), seconds |
 | `bb-guard.timer` | checks that the rules are in place and first in order, refreshes integration subnets | every few minutes, milliseconds |
 | nDPId (optional) | flow capture and classification | low, depends on traffic |
 | listener (bash + `jq`) | reads nDPId JSON events, adds flows to a set in batches | almost zero |
@@ -155,6 +157,7 @@ The protocol details below are re-verified whenever the nDPId version changes.
 - **Validation twice:** in `jq` (IPv4/IPv6 patterns, port range) and once more in bash before applying. Other strings from events (SNI, host names, etc.) are untrusted and are never substituted into commands.
 - **Batched application:** accumulated additions are applied every few seconds in a single call (`ipset restore -exist` with the `flow_ttl` timeout, or a single `nft -f -` transaction).
 - **Deduplication:** an associative array "flow → time until which repeated events are ignored" (`flow_dedup`, 600 s by default). After the window the entry is refreshed and the TTL extended. The array size is capped (100,000 entries); when full it is cleared, so memory does not grow.
+- **Learned nodes (S11).** The remote endpoints of a detected flow also go into the `learn` set (`address,protocol:port`, timeout `learn_ttl`), because swarm peers return from other source ports: for UDP (DHT) both ends, for TCP only the side that was connected to. Ports below 1024 and the usual ports of other services (1194, 1723, 3128, 3389, 3478, 5060, 5222, 5228, 5349, 8000, 8080, 8443, 8888, 51820) are never learned, and neither is a flow with an allowlisted end. The `jq` filter also emits `T` lines: a tracker-like host name (`tracker`, `announce`, `opentracker`, `udp-tracker`) on a non-web port teaches the server. With `fanout_threshold` above 0 it emits `U` lines for flows nDPI could not classify; a source reaching that many different hosts within a minute raises `p2p_suspect` once (monitor only: nothing is blocked).
 - **Protection:** addresses from the allowlist and private ranges never enter `flow`; the number of new entries per minute is limited (`flow_rate_limit`); when exceeded, the listener pauses and sends a `rate_limit` notification.
 - **Resilience:** corrupted, truncated and oversized messages are skipped or close the connection (see above), nDPId reconnects, and `bb-listener.socket` stays active.
 - **Privileges.** The listener runs as the unprivileged user `bb` with only `CAP_NET_ADMIN`. It cannot read `/etc/bb`: it gets a copy of the few settings it needs in `/var/lib/bb/listener.conf`, writes only to `/var/lib/bb/listener/`, reads the allowlist from the live kernel set, and leaves `rate_limit` notes that the guard turns into notifications (see D-009).
@@ -178,6 +181,17 @@ List file format: one entry per line (IP or CIDR), lines starting with `#` and e
 List sanitizing: private and special-purpose ranges (RFC 1918, 100.64.0.0/10, loopback, link-local, ULA `fc00::/7`) are removed from external lists unless `strip_private=no`. This keeps container and cluster networks from being blocked.
 
 Entries broader than /8 (IPv4) or /16 (IPv6) are rejected, so that one bad line cannot block everything (see D-005).
+
+### DHT nodes: sources, memory, freshness (S11)
+
+- **Sources.** `dht.nodes` holds bootstrap `name:port` lines that are resolved; `dht.sources` holds up to 20 remote lists (`https://` URL or `file:///path`) with `ip:port` or `[ipv6]:port` lines. Remote lists go through `fetch_source` (https only, size limit) and only literal addresses are taken: nothing from the network is resolved. Private and special addresses are removed as in the lists.
+- **Memory.** DNS answers for a bootstrap name rotate, so every node seen within `dht_keep` (7 days) stays in the cache and a node not seen for longer is dropped. A run that found no node at all is rejected like an empty list even if older nodes are remembered, so an outage never looks like a fresh update. The `dht` set is as large as `list_maxelem` allows (iptables backend).
+- **Freshness.** `bb-dht.timer` refreshes the DHT cache every `dht_interval` (6 h) with `bb list update dht`. `bb guard` raises `dht_stale` when the cache is older than twice that interval, and `bb status` shows its age.
+- **No complete list exists.** The real DHT has millions of nodes and no authoritative list; what makes the coverage real is the memory above, the learned nodes (section 6.4) and the signatures below.
+
+### Payload signatures (S11)
+
+With `sig_match=yes` (default `no`) the first packets of a flow are matched on their payload, in the kernel, on ports other than 53, 80, 443 and 853: a DHT query (`d1:ad2:id20:`) or reply (`d1:rd2:id20:`) over UDP, a UDP tracker connect request (magic `0x41727101980`, 16 bytes) and the BitTorrent handshake over TCP (`\x13BitTorrent protocol`, at a TCP header of 20 or 32 bytes). They come after the set lookups, so known flows and nodes are dropped without a payload scan. In `block` mode a match drops the packet, records the flow in `flow` and the queried or answering node in `learn`; in `monitor` mode it only counts and logs. The counters are `sigdht`, `sigtrk` and `sigbt` (`bb stats`). The iptables backend uses `xt_string` and one small chain per signature (`BB_SIG_*`); the nft backend uses raw payload expressions in the chain `bb_sig`.
 
 ### Several interfaces
 
@@ -395,7 +409,7 @@ Installation: `apt-get install -y <packages>` and `dnf install -y <packages>`. I
 | `/var/lib/bb/` | list cache, copy of dynamic flows, notification queue, integration networks, `manifest` (what `bb` installed, for `bb uninstall`) |
 | `/var/backups/bb/` | rule backups (`iptables-save` for the chain or `nft list table`, ipset dump) |
 
-Main `bb.conf` parameters: `lang` (`en` or `ru`, chosen at install), `backend` (detected at install), `install_backend`, `mode`, `ipv6`, `hook_priority` (-310, nft only), `list_maxelem` (1048576), `flow_ttl` (24h), `flow_maxelem` (262144), `flow_dedup` (600), `max_event_size` (1048576), `min_list_ratio` (50), `strip_private` (yes), `integrations` (auto), `guard_interval`, `confirm_timeout` (60), `flow_rate_limit`, `notify_*` (section 9, including `notify_lang`).
+Main `bb.conf` parameters: `lang` (`en` or `ru`, chosen at install), `backend` (detected at install), `install_backend`, `mode`, `ipv6`, `hook_priority` (-310, nft only), `list_maxelem` (1048576), `flow_ttl` (24h), `flow_maxelem` (262144), `flow_dedup` (600), `max_event_size` (1048576), `min_list_ratio` (50), `strip_private` (yes), `integrations` (auto), `guard_interval`, `confirm_timeout` (60), `flow_rate_limit`, `dht_interval` (6h), `dht_keep` (7d), `learn` (yes), `learn_ttl` (6h), `sig_match` (no), `fanout_threshold` (0 = off), `notify_*` (section 9, including `notify_lang`). Files: `dht.nodes` (bootstrap hosts), `dht.sources` (remote node lists), `/var/lib/bb/dht.seen` (nodes with the time they were last seen).
 
 The configuration consists of `KEY='value'` lines, is read by a strict parser (no `source`), is written atomically (`.new` → `mv`) and has mode 0600.
 
@@ -404,6 +418,7 @@ The configuration consists of `KEY='value'` lines, is read by a strict parser (n
 | `bb-sets.service` | iptables backend only: creates the sets from the cache before other firewall services load; `Before=netfilter-persistent.service iptables.service ip6tables.service ufw.service` |
 | `bb-firewall.service` | applies the rules at boot after the other firewall services and saves the dynamic sets on stop; `After=nftables.service netfilter-persistent.service iptables.service ip6tables.service ufw.service bb-sets.service`, `Before=docker.service k3s.service`. The ordering is checked with `systemd-analyze verify` for cycles |
 | `bb-update.timer` / `.service` | daily refresh of lists and DHT nodes |
+| `bb-dht.timer` / `.service` | refresh of the DHT node list every `dht_interval` (`bb list update dht`) |
 | `bb-guard.timer` / `.service` | checks the rules and their position, reapplies them if they disappear, refreshes integration subnets |
 | `bb-digest.timer` / `.service` | daily digest (if the `digest` event is enabled) |
 | `bb-notify-failure@.service` | template unit invoked through `OnFailure=` for `bb` units; sends `service_failed` |
@@ -443,7 +458,9 @@ Levers: a port BPF filter for nDPId and disabling analysis on interfaces where i
 
 - DPI blocking is reactive: the first packets of a flow pass before classification;
 - encrypted and obfuscated BitTorrent (non-standard ports) is detected less reliably;
-- tracker and DHT node lists cover only known addresses: a client with a peer cache, magnet links or PEX bypasses them;
+- tracker and DHT node lists cover only known addresses: a client with a peer cache, magnet links or PEX bypasses them (learned nodes and signatures narrow this, they do not close it);
+- payload signatures see only unencrypted DHT and handshakes: protocol encryption (MSE), uTP and a TCP header with unusual options are not matched; a signature costs CPU on every inspected packet, hence the opt-in `sig_match`;
+- the fan-out alert is a heuristic and only notifies;
 - overly broad blocklists (CDNs, hosting) cause false positives, hence the monitor mode, the allowlist and private-range sanitizing;
 - eBPF-based CNIs in k8s may bypass netfilter (section 8.2);
 - the listener depends on the format and framing of nDPId events; they are re-verified by tests whenever the nDPId version changes;
@@ -494,7 +511,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 
 - The cited tests are checked by `tests/check-spec.sh` (also part of `make test`): the file must exist, the test name part must be in it, a `[x]` criterion without a test fails, and the status table below must equal the one computed from the criteria. The table is never edited by hand: run `tests/check-spec.sh --table`.
 - Where the implementation deliberately differs from this file, the difference is recorded in the deviation register (section 18) and not left implicit.
-- Stages: 1. core (S1); 2. lists (S2, S3); 3. installation, notifications, integrations (S4, S5, S6); 4. dynamic layer (S7); 5. machine-readable output and logs (S8); 6. test matrix (S9); 7. documentation and release (S10).
+- Stages: 1. core (S1); 2. lists (S2, S3); 3. installation, notifications, integrations (S4, S5, S6); 4. dynamic layer (S7); 5. machine-readable output and logs (S8); 6. test matrix (S9); 7. documentation and release (S10); 8. current DHT lists and wider detection (S11).
 
 | Slice | Title | Status | Criteria |
 |---|---|---|---|
@@ -508,6 +525,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 | S8 | Machine-readable output and logs | done | 3/3 |
 | S9 | Test matrix and CI | partial | 3/7 |
 | S10 | Documentation and release | done | 4/4 |
+| S11 | Current DHT lists and wider detection | done | 16/16 |
 
 ---
 
@@ -745,7 +763,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 
 ### Slice 10: Documentation and release
 
-**Files:** `README.md`, `LICENSE`, `CHANGELOG.md`, `.github/workflows/release.yml`, `tests/check-release.sh`.
+**Files:** `README.md`, `LICENSE`, `tech.md` (section 20, the changelog), `.github/workflows/release.yml`, `tests/check-release.sh`.
 
 **What it does:** the user documentation and the release.
 
@@ -753,12 +771,43 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 
 1. [x] **S10.1** The README states `Status: under development`, names the license, and does not point to this file. (tests/spec.bats: README)
 2. [x] **S10.2** The repository carries the MIT license. (tests/spec.bats: license)
-3. [x] **S10.3** `CHANGELOG.md` follows Keep a Changelog. (tests/spec.bats: CHANGELOG.md follows Keep a Changelog)
-4. [x] **S10.4** A tag produces a release with checksums, and the version in the CHANGELOG and in the tag agree. The check and the archive with `SHA256SUMS` are tested; `release.yml` ran for `v0.1.0` (published with `bb-0.1.0.tar.gz` and `SHA256SUMS`, the checksum verified after downloading) (manual). (tests/spec.bats: release check: the tag, BB_VERSION and the CHANGELOG must agree)
+3. [x] **S10.3** The changelog (section 20 of this file) follows Keep a Changelog. (tests/spec.bats: the changelog follows Keep a Changelog)
+4. [x] **S10.4** A tag produces a release with checksums, and the version in the changelog and in the tag agree. The check and the archive with `SHA256SUMS` are tested; `release.yml` ran for `v0.1.0` (published with `bb-0.1.0.tar.gz` and `SHA256SUMS`, the checksum verified after downloading) (manual). (tests/spec.bats: release check: the tag, BB_VERSION and the changelog must agree)
 
 **Tests:** `tests/spec.bats`.
 
 **Not to do:** a documentation site.
+
+---
+
+### Slice 11: Current DHT lists and wider detection
+
+**Files:** `src/bb`, `lang/*.sh`, `tests/detect.bats`.
+
+**What it does:** DHT node lists that are downloaded, remembered and refreshed on their own; nodes learned from detected flows; payload signatures; a fan-out alert; `bb stats`.
+
+**Acceptance criteria:**
+
+1. [x] **S11.1** `dht.sources` lists are read; hostnames, private and malformed nodes are ignored. (tests/detect.bats: dht: remote sources are read)
+2. [x] **S11.2** Nodes are remembered for `dht_keep` and then forgotten. (tests/detect.bats: dht: nodes are remembered for dht_keep)
+3. [x] **S11.3** A run with no node at all is rejected and keeps the cache. (tests/detect.bats: dht: a total outage is rejected)
+4. [x] **S11.4** The iptables `dht` set holds more than 65536 nodes. (tests/detect.bats: dht: the set holds more than 65536 nodes)
+5. [x] **S11.5** The guard raises `dht_stale` for an old cache and not for a fresh one. (tests/detect.bats: dht: a stale cache raises dht_stale)
+6. [x] **S11.6** The DHT timer follows `dht_interval` and runs a DHT-only update. (tests/detect.bats: dht: the refresh timer follows dht_interval)
+7. [x] **S11.7** `bb status` shows the cache age and a bad `dht_interval` is reported. (tests/detect.bats: dht: status shows the age)
+8. [x] **S11.8** DHT, UDP tracker and BitTorrent handshake signatures are counted in monitor mode, dropped and learned in block mode, and web/DNS ports are not inspected. (tests/detect.bats: signatures: DHT, UDP tracker and BitTorrent handshake)
+9. [x] **S11.9** Nothing is inspected unless `sig_match=yes`. (tests/detect.bats: signatures: nothing is inspected)
+10. [x] **S11.10** Removal deletes the signature chains. (tests/detect.bats: signatures: removal deletes the signature chains)
+11. [x] **S11.11** Nodes of detected flows are learned; web and service ports are not. (tests/detect.bats: learn: nodes of detected flows are learned)
+12. [x] **S11.12** `learn=no` and the allowlist keep nodes out. (tests/detect.bats: learn: learn=no and the allowlist)
+13. [x] **S11.13** A learned node is dropped on its port. (tests/detect.bats: learn: a learned node is dropped on its port)
+14. [x] **S11.14** Tracker-like host names on non-web ports are learned. (tests/detect.bats: learn: tracker-like host names)
+15. [x] **S11.15** Many unclassified peers raise `p2p_suspect` once, block nothing, and the alert is off by default. (tests/detect.bats: fan-out: many unclassified peers)
+16. [x] **S11.16** `bb stats` shows every layer, the learned set and the DHT cache, in both languages. (tests/detect.bats: stats: shows every layer)
+
+**Tests:** `tests/detect.bats`.
+
+**Not to do:** crawling the DHT; blocking on the fan-out heuristic; resolving host names found in remote lists.
 
 ---
 
@@ -785,3 +834,57 @@ A deviation is a place where the implementation deliberately does something othe
 | D-008 | §6.4, §13 | The socket of `bb-listener.socket` belongs to the nDPId user (`SocketUser=bb-ndpid`, mode 0600) and not to root. | The text asks for nDPId to run as a separate user and for a socket that only root can use, which would keep nDPId from connecting. | active | (tests/dpi_install.bats: units: the socket belongs to the nDPId user) |
 | D-009 | §6.4, §13 | The listener (user `bb`) reads a root-written copy of its settings from `/var/lib/bb/listener.conf`, writes only to `/var/lib/bb/listener/`, reads the allowlist from the live kernel set, and leaves `rate_limit` notes that the guard turns into notifications (so such a notification can be up to `guard_interval` late). | `bb.conf` and `notify.conf` are root-only, so an unprivileged listener cannot read them or send notifications itself, and a narrower writable path than `/var/lib/bb` keeps it from touching root's files. | active | (tests/dpi_install.bats: the listener runs as an unprivileged user with CAP_NET_ADMIN and nothing else) (tests/dpi.bats: exceeding the rate limit pauses the listener and raises rate_limit once) |
 | D-010 | §6.4 | nDPId is started with `-u bb-ndpid -g bb-ndpid -a bb -o max-reader-threads=4`, and the socket accepts 8 connections instead of 4 (4 more for each additional interface, see "Several interfaces"). | Verified on nDPId 1.7: started as an unprivileged user it tries to switch to `nobody` and exits unless `-u` and `-g` name its own user, and it opens one collector connection per reader thread (10 by default), so a limit of 4 would turn most of them away. | active | (tests/dpi_install.bats: units: the socket belongs to the nDPId user) (tests/e2e.bats: a live BitTorrent connection is detected) |
+
+## 19. Development workflow
+
+- **Branches.** `main` holds released, working code; `dev` is where all changes land first. Work is done on `dev` (or on a short-lived feature branch that is merged into `dev`), the CI runs on every push to `dev` and `main` and on pull requests, and when `dev` is green it is merged into `main` (a merge commit, so that the merge stays visible in the history). A feature branch is deleted as soon as it is merged. Nothing is committed straight to `main` except that merge.
+- **Releases.** A release is a tag `vX.Y.Z` on `main`. The tag, `BB_VERSION` and the dated section of the changelog (section 20) must agree; `tests/check-release.sh` checks it and `.github/workflows/release.yml` publishes the archive with `SHA256SUMS`.
+- **Changelog.** There is no separate changelog file: section 20 of this file is the changelog (Keep a Changelog format). Every change that a user can see is recorded under `### [Unreleased]` in the same commit that makes it.
+- **First use.** The slice 11 work (current DHT lists, learned nodes, payload signatures, fan-out alert, `bb stats`) was pushed to `dev` and merged into `main` this way; its feature branch was deleted after the merge.
+
+## 20. Changelog
+
+All notable changes to this project are documented in this section. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The revisions of this specification itself are listed at the top of the file.
+
+### [Unreleased]
+
+#### Added
+
+- DHT lists that stay current: remote node lists in `dht.sources`, nodes remembered for `dht_keep`, a refresh every `dht_interval` (`bb-dht.timer`), a `dht_stale` alert from the guard and the cache age in `bb status`.
+- Learned nodes: the endpoints of detected flows and tracker-like host names go into a `learn` set with a timeout.
+- Optional payload signatures (`sig_match=yes`): DHT queries and replies, UDP tracker connect, BitTorrent TCP handshake, on both backends.
+- Optional fan-out alert (`fanout_threshold`) and the `p2p_suspect` event; `bb stats` shows which layer caught how much.
+
+#### Changed
+
+- The changelog moved from `CHANGELOG.md` into section 20 of `tech.md`; the release check, the release workflow and `make dist` read it there. Section 19 records the `dev` → `main` workflow.
+
+#### Fixed
+
+- The iptables `dht` set no longer stops at 65536 entries (it follows `list_maxelem`).
+
+### [0.1.0] - 2026-11-10
+
+#### Added
+
+- Core: configuration, locking, `monitor` and `block` modes with confirmation and rollback, manual bans, allowlist.
+- Blocklists with sanitizing, size and shrink limits, `sha256` checks and daily updates; DHT bootstrap nodes.
+- Backends `iptables` + `ipset` and `nft`, chosen from what is installed; a guard that restores the rules.
+- Installer and uninstaller, systemd units, backups and a self-check.
+- Telegram and Matrix notifications with a retry queue and a daily digest.
+- Integrations with Docker, k3s/k8s, ufw and firewalld, and `bb doctor`.
+- Dynamic layer: nDPId build, the listener and `bb show flows`.
+- `bb status --json` and `bb doctor --json`; `bb log [-f] [-n N]` for the journal and kernel messages.
+- Several interfaces for traffic inspection: `--iface eth0,eth1` starts one nDPId process for each.
+- IPv4 keeps being blocked, with a warning, on a host whose `ip6tables` cannot use the `raw` table.
+- English and Russian interface.
+- `bb ban list` shows the manual bans with the time left; `bb allow list` shows the allowlist with the source of each entry.
+
+#### Fixed
+
+- List sanitizing also drops an entry that *contains* a private or special-purpose range (for example `172.0.0.0/8` or `100.0.0.0/8`), not only entries inside one.
+- Values in notification events are no longer expanded as globs against the working directory.
+- `bb notify setup telegram` shows the detected chat ID, warns when several chats wrote to the bot, and asks for confirmation on a terminal.
+- The notification queue is read under its lock, and queue IDs include the process ID, so two events in the same second cannot share an ID (and a Matrix transaction ID).
+- k3s pod and service ranges are also read from `--cluster-cidr` and `--service-cidr` in the `k3s` service unit.
+- The dynamic-layer listener no longer waits for a full 4 KB block of events when `awk` is `mawk` (the default on Debian and Ubuntu): a detected flow is now added within seconds instead of when nDPId disconnects or enough events pile up.
