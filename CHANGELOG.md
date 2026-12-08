@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- DHT lists that stay current: remote node lists in `dht.sources`, nodes remembered for `dht_keep`, a refresh every `dht_interval` (`bb-dht.timer`), a `dht_stale` alert from the guard and the cache age in `bb status`.
+- Learned nodes: the endpoints of detected flows and tracker-like host names go into a `learn` set with a timeout.
+- Optional payload signatures (`sig_match=yes`): DHT queries and replies, UDP tracker connect, BitTorrent TCP handshake, on both backends.
+- Optional fan-out alert (`fanout_threshold`) and the `p2p_suspect` event; `bb stats` shows which layer caught how much.
+
+### Fixed
+
+- The iptables `dht` set no longer stops at 65536 entries (it follows `list_maxelem`).
+
 ## [0.1.0] - 2026-11-10
 
 ### Added

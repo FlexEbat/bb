@@ -102,6 +102,7 @@ MSG[help_main]="bb - лёгкий блокировщик BitTorrent, DHT и чё
   install / uninstall         установить bb (мастер) или удалить всё, что он создал
   apply                       пересобрать правила из конфигурации
   status                      бэкенд, режим, размеры наборов, счётчики
+  stats                       какой уровень обнаружения сколько поймал
   mode monitor|block          сменить режим (block --confirm N откатится без подтверждения)
   ban IP|СЕТЬ [--ttl 7d]      ручная блокировка   unban IP|СЕТЬ   снять блокировку
   ban list                    показать ручные блокировки
@@ -269,7 +270,7 @@ MSG[help_notify]="Использование: bb notify setup telegram|matrix | 
 setup запрашивает секреты (они не показываются и не попадают в журнал) и проверяет их тестовым
 сообщением. Для Telegram дополнительные пакеты не нужны; для Matrix нужны jq и незашифрованная комната.
 events показывает или задаёт включённые события (через запятую): mode_changed, guard_restored,
-list_update_failed, list_rejected, service_failed, rate_limit, integration_changed,
+list_update_failed, list_rejected, service_failed, rate_limit, dht_stale, p2p_suspect, integration_changed,
 manual_change, digest, install, uninstall."
 
 MSG[err_integrate_name]="неизвестная интеграция «%s» (docker, k8s, ufw, firewalld, auto, none или status)"
@@ -376,3 +377,29 @@ MSG[help_show]="Использование: bb show flows [--limit N | --all]
 
 Показывает потоки, которые добавил анализ трафика (динамические наборы), и сколько секунд осталось у каждого.
 По умолчанию показаны первые 1000."
+
+# bb stats, DHT sources, learned nodes, signature matching
+MSG[warn_dht_sources_max]="dht.sources: используются только первые 20 источников"
+MSG[warn_dht_source_bad]="dht.sources: '%s' - не https:// URL и не file:///путь (пропущено)"
+MSG[warn_dht_source_fetch]="не удалось скачать список DHT-узлов %s"
+MSG[status_dht_age]="DHT-узлы обновлены %s назад (обновление раз в %s)"
+MSG[ev_dht_stale]="список DHT-узлов слишком долго не обновлялся"
+MSG[ev_p2p_suspect]="узел обращается к очень многим пирам с нераспознанным трафиком (возможен торрент-рой)"
+MSG[stats_title]="Уровни обнаружения (пакеты и байты: отброшены, а в режиме monitor - совпали):"
+MSG[stats_layer]="  %-26s пакетов %s, байт %s"
+MSG[stats_l_manual]="ручные блокировки"
+MSG[stats_l_list]="чёрные списки"
+MSG[stats_l_dht]="DHT-узлы"
+MSG[stats_l_learn]="выученные узлы"
+MSG[stats_l_sigdht]="сигнатура: DHT"
+MSG[stats_l_sigtrk]="сигнатура: UDP-трекер"
+MSG[stats_l_sigbt]="сигнатура: BitTorrent по TCP"
+MSG[stats_l_flow]="потоки от анализа трафика"
+MSG[stats_learned]="Выученных узлов в наборах: %s (обучение: %s, хранятся %s)."
+MSG[stats_dht]="Кэш DHT: записей %s, обновлён %s назад (интервал %s)."
+MSG[stats_sig]="Сигнатуры: %s. Порог fan-out оповещения: %s (0 - выключено)."
+MSG[help_stats]="Использование: bb stats
+
+Показывает, какой уровень сколько трафика поймал: ручные блокировки, чёрные списки, DHT-узлы, узлы,
+выученные из обнаруженных потоков, сигнатуры по содержимому (sig_match=yes) и потоки от анализа
+трафика, а также размер набора выученных узлов и возраст кэша DHT."
