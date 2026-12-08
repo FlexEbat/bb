@@ -1,11 +1,12 @@
 # bb — a lightweight CLI blocker for BitTorrent, DHT and blocklists
 
-**Version: v2** (2026-11-05)
+**Version: v3** (2026-12-08)
 
 **Status: under development.** Progress is tracked per slice in section 17; intentional differences between the code and this text are in section 18.
 
 Changelog:
 
+- v3 (2026-12-08): section 19 (branches and releases) and section 20 (the changelog, which no longer has a file of its own); slice 11 (current DHT lists and wider detection) and its sections in 6.4, 7, 12, 15.
 - v2 (2026-11-05): section 17 rewritten as slices with a status that is checked against the tests; new section 18, the deviation register; `bb uninstall` removes everything `bb` installed or configured, including the packages it added (sections 10, 11, 13, 16); verified facts about the nDPId event stream (sections 6.4, 11).
 - v1: the first version of the specification.
 
@@ -762,7 +763,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 
 ### Slice 10: Documentation and release
 
-**Files:** `README.md`, `LICENSE`, `CHANGELOG.md`, `.github/workflows/release.yml`, `tests/check-release.sh`.
+**Files:** `README.md`, `LICENSE`, `tech.md` (section 20, the changelog), `.github/workflows/release.yml`, `tests/check-release.sh`.
 
 **What it does:** the user documentation and the release.
 
@@ -770,8 +771,8 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 
 1. [x] **S10.1** The README states `Status: under development`, names the license, and does not point to this file. (tests/spec.bats: README)
 2. [x] **S10.2** The repository carries the MIT license. (tests/spec.bats: license)
-3. [x] **S10.3** `CHANGELOG.md` follows Keep a Changelog. (tests/spec.bats: CHANGELOG.md follows Keep a Changelog)
-4. [x] **S10.4** A tag produces a release with checksums, and the version in the CHANGELOG and in the tag agree. The check and the archive with `SHA256SUMS` are tested; `release.yml` ran for `v0.1.0` (published with `bb-0.1.0.tar.gz` and `SHA256SUMS`, the checksum verified after downloading) (manual). (tests/spec.bats: release check: the tag, BB_VERSION and the CHANGELOG must agree)
+3. [x] **S10.3** The changelog (section 20 of this file) follows Keep a Changelog. (tests/spec.bats: the changelog follows Keep a Changelog)
+4. [x] **S10.4** A tag produces a release with checksums, and the version in the changelog and in the tag agree. The check and the archive with `SHA256SUMS` are tested; `release.yml` ran for `v0.1.0` (published with `bb-0.1.0.tar.gz` and `SHA256SUMS`, the checksum verified after downloading) (manual). (tests/spec.bats: release check: the tag, BB_VERSION and the changelog must agree)
 
 **Tests:** `tests/spec.bats`.
 
@@ -833,3 +834,57 @@ A deviation is a place where the implementation deliberately does something othe
 | D-008 | §6.4, §13 | The socket of `bb-listener.socket` belongs to the nDPId user (`SocketUser=bb-ndpid`, mode 0600) and not to root. | The text asks for nDPId to run as a separate user and for a socket that only root can use, which would keep nDPId from connecting. | active | (tests/dpi_install.bats: units: the socket belongs to the nDPId user) |
 | D-009 | §6.4, §13 | The listener (user `bb`) reads a root-written copy of its settings from `/var/lib/bb/listener.conf`, writes only to `/var/lib/bb/listener/`, reads the allowlist from the live kernel set, and leaves `rate_limit` notes that the guard turns into notifications (so such a notification can be up to `guard_interval` late). | `bb.conf` and `notify.conf` are root-only, so an unprivileged listener cannot read them or send notifications itself, and a narrower writable path than `/var/lib/bb` keeps it from touching root's files. | active | (tests/dpi_install.bats: the listener runs as an unprivileged user with CAP_NET_ADMIN and nothing else) (tests/dpi.bats: exceeding the rate limit pauses the listener and raises rate_limit once) |
 | D-010 | §6.4 | nDPId is started with `-u bb-ndpid -g bb-ndpid -a bb -o max-reader-threads=4`, and the socket accepts 8 connections instead of 4 (4 more for each additional interface, see "Several interfaces"). | Verified on nDPId 1.7: started as an unprivileged user it tries to switch to `nobody` and exits unless `-u` and `-g` name its own user, and it opens one collector connection per reader thread (10 by default), so a limit of 4 would turn most of them away. | active | (tests/dpi_install.bats: units: the socket belongs to the nDPId user) (tests/e2e.bats: a live BitTorrent connection is detected) |
+
+## 19. Development workflow
+
+- **Branches.** `main` holds released, working code; `dev` is where all changes land first. Work is done on `dev` (or on a short-lived feature branch that is merged into `dev`), the CI runs on every push to `dev` and `main` and on pull requests, and when `dev` is green it is merged into `main` (a merge commit, so that the merge stays visible in the history). A feature branch is deleted as soon as it is merged. Nothing is committed straight to `main` except that merge.
+- **Releases.** A release is a tag `vX.Y.Z` on `main`. The tag, `BB_VERSION` and the dated section of the changelog (section 20) must agree; `tests/check-release.sh` checks it and `.github/workflows/release.yml` publishes the archive with `SHA256SUMS`.
+- **Changelog.** There is no separate changelog file: section 20 of this file is the changelog (Keep a Changelog format). Every change that a user can see is recorded under `### [Unreleased]` in the same commit that makes it.
+- **First use.** The slice 11 work (current DHT lists, learned nodes, payload signatures, fan-out alert, `bb stats`) was pushed to `dev` and merged into `main` this way; its feature branch was deleted after the merge.
+
+## 20. Changelog
+
+All notable changes to this project are documented in this section. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The revisions of this specification itself are listed at the top of the file.
+
+### [Unreleased]
+
+#### Added
+
+- DHT lists that stay current: remote node lists in `dht.sources`, nodes remembered for `dht_keep`, a refresh every `dht_interval` (`bb-dht.timer`), a `dht_stale` alert from the guard and the cache age in `bb status`.
+- Learned nodes: the endpoints of detected flows and tracker-like host names go into a `learn` set with a timeout.
+- Optional payload signatures (`sig_match=yes`): DHT queries and replies, UDP tracker connect, BitTorrent TCP handshake, on both backends.
+- Optional fan-out alert (`fanout_threshold`) and the `p2p_suspect` event; `bb stats` shows which layer caught how much.
+
+#### Changed
+
+- The changelog moved from `CHANGELOG.md` into section 20 of `tech.md`; the release check, the release workflow and `make dist` read it there. Section 19 records the `dev` → `main` workflow.
+
+#### Fixed
+
+- The iptables `dht` set no longer stops at 65536 entries (it follows `list_maxelem`).
+
+### [0.1.0] - 2026-11-10
+
+#### Added
+
+- Core: configuration, locking, `monitor` and `block` modes with confirmation and rollback, manual bans, allowlist.
+- Blocklists with sanitizing, size and shrink limits, `sha256` checks and daily updates; DHT bootstrap nodes.
+- Backends `iptables` + `ipset` and `nft`, chosen from what is installed; a guard that restores the rules.
+- Installer and uninstaller, systemd units, backups and a self-check.
+- Telegram and Matrix notifications with a retry queue and a daily digest.
+- Integrations with Docker, k3s/k8s, ufw and firewalld, and `bb doctor`.
+- Dynamic layer: nDPId build, the listener and `bb show flows`.
+- `bb status --json` and `bb doctor --json`; `bb log [-f] [-n N]` for the journal and kernel messages.
+- Several interfaces for traffic inspection: `--iface eth0,eth1` starts one nDPId process for each.
+- IPv4 keeps being blocked, with a warning, on a host whose `ip6tables` cannot use the `raw` table.
+- English and Russian interface.
+- `bb ban list` shows the manual bans with the time left; `bb allow list` shows the allowlist with the source of each entry.
+
+#### Fixed
+
+- List sanitizing also drops an entry that *contains* a private or special-purpose range (for example `172.0.0.0/8` or `100.0.0.0/8`), not only entries inside one.
+- Values in notification events are no longer expanded as globs against the working directory.
+- `bb notify setup telegram` shows the detected chat ID, warns when several chats wrote to the bot, and asks for confirmation on a terminal.
+- The notification queue is read under its lock, and queue IDs include the process ID, so two events in the same second cannot share an ID (and a Matrix transaction ID).
+- k3s pod and service ranges are also read from `--cluster-cidr` and `--service-cidr` in the `k3s` service unit.
+- The dynamic-layer listener no longer waits for a full 4 KB block of events when `awk` is `mawk` (the default on Debian and Ubuntu): a detected flow is now added within seconds instead of when nDPId disconnects or enough events pile up.

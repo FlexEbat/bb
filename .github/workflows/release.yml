@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Tag, BB_VERSION and CHANGELOG must agree
+      - name: Tag, BB_VERSION and the changelog must agree
         run: bash tests/check-release.sh "$GITHUB_REF_NAME"
       - name: Test
         run: |
@@ -23,5 +23,5 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           v=${GITHUB_REF_NAME#v}
-          notes=$(awk -v v="$v" '$0 ~ "^## \\[" v "\\]" { on = 1; next } on && /^## / { exit } on' CHANGELOG.md)
+          notes=$(awk -v v="$v" '$0 ~ "^### \\[" v "\\]" { on = 1; next } on && /^##/ && !/^####/ { exit } on' tech.md)
           gh release create "$GITHUB_REF_NAME" dist/* --title "bb $v" --notes "$notes"
