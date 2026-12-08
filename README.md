@@ -7,7 +7,11 @@ Status: under development
 ## Features
 
 - **Blocklists:** import IP/CIDR lists from files or URLs, updated daily by a systemd timer.
-- **DHT:** the well-known DHT bootstrap nodes are resolved daily and blocked in their own set (honouring the port mode).
+- **DHT:** the well-known DHT bootstrap nodes and any remote lists in `/etc/bb/dht.sources` (one `https://` URL or `file:///path` per line, `ip:port` entries) are refreshed every 6 hours (`dht_interval`). Nodes stay in the set for 7 days after they were last seen (`dht_keep`), the guard alerts (`dht_stale`) if updates stop, and `bb status` shows the age.
+- **Learned nodes:** the endpoints of flows nDPId identifies as BitTorrent, and servers with tracker-like names on non-web ports, are blocked for `learn_ttl` (`learn=yes`).
+- **Payload signatures (opt-in, `sig_match=yes`):** DHT queries/replies, UDP tracker connects and the BitTorrent TCP handshake are matched in the kernel; they cost CPU on inspected packets, so try them in monitor mode first.
+- **Fan-out alert (opt-in, `fanout_threshold=N`):** notifies (`p2p_suspect`) when one host reaches N peers with unclassified traffic within a minute; it never blocks.
+- `bb stats` shows which layer caught how much.
 - **Tracker lists:** `bb` ships no tracker list of its own. Add one as an ordinary list (`bb list add`); tracker URLs such as `udp://host:port/announce` are reduced to the host, resolved, and blocked together with your other lists.
 - **Manual bans and allowlist:** ban with an optional TTL; allowlisted addresses are never blocked.
 - **Optional DPI layer:** [nDPId](https://github.com/utoni/nDPId) detects BitTorrent flows and a small bash listener (parsing events with `jq`) adds them to a set with a TTL.

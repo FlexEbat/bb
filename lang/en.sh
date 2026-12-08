@@ -103,6 +103,7 @@ Usage: bb COMMAND [options]       (add --help to any command)
   install / uninstall         set bb up (wizard) or remove everything it created
   apply                       rebuild the rules from the configuration
   status                      backend, mode, set sizes, counters
+  stats                       which detection layer caught how much
   mode monitor|block          switch mode (block --confirm N reverts if not confirmed)
   ban IP|NET [--ttl 7d]       manual ban        unban IP|NET   remove a ban
   ban list                    show the manual bans
@@ -269,7 +270,7 @@ MSG[help_notify]="Usage: bb notify setup telegram|matrix | test | status | enabl
 setup asks for the secrets (they are never shown or logged) and verifies them with a test
 message. Telegram needs no extra packages; Matrix needs jq and an unencrypted room.
 events shows or sets the enabled events (comma-separated): mode_changed, guard_restored,
-list_update_failed, list_rejected, service_failed, rate_limit, integration_changed,
+list_update_failed, list_rejected, service_failed, rate_limit, dht_stale, p2p_suspect, integration_changed,
 manual_change, digest, install, uninstall."
 
 MSG[err_integrate_name]="unknown integration '%s' (use docker, k8s, ufw, firewalld, auto, none or status)"
@@ -376,3 +377,29 @@ MSG[help_show]="Usage: bb show flows [--limit N | --all]
 
 Lists the flows that traffic inspection added (the dynamic sets) with the seconds left of each.
 By default the first 1000 are shown."
+
+# bb stats, DHT sources, learned nodes, signature matching
+MSG[warn_dht_sources_max]="dht.sources: only the first 20 sources are used"
+MSG[warn_dht_source_bad]="dht.sources: '%s' is not an https:// URL or a file:///path (skipped)"
+MSG[warn_dht_source_fetch]="could not download the DHT node list %s"
+MSG[status_dht_age]="DHT nodes last updated %s ago (refreshed every %s)"
+MSG[ev_dht_stale]="the DHT node list has not been updated for too long"
+MSG[ev_p2p_suspect]="a host contacts very many peers with unrecognised traffic (possible swarm)"
+MSG[stats_title]="Detection layers (packets and bytes dropped or, in monitor mode, matched):"
+MSG[stats_layer]="  %-26s packets %s, bytes %s"
+MSG[stats_l_manual]="manual bans"
+MSG[stats_l_list]="blocklists"
+MSG[stats_l_dht]="DHT nodes"
+MSG[stats_l_learn]="learned nodes"
+MSG[stats_l_sigdht]="signature: DHT"
+MSG[stats_l_sigtrk]="signature: UDP tracker"
+MSG[stats_l_sigbt]="signature: BitTorrent TCP"
+MSG[stats_l_flow]="flows from traffic inspection"
+MSG[stats_learned]="Learned nodes in the sets: %s (learning: %s, kept for %s)."
+MSG[stats_dht]="DHT cache: %s entries, updated %s ago (interval %s)."
+MSG[stats_sig]="Signature matching: %s. Fan-out alert threshold: %s (0 = off)."
+MSG[help_stats]="Usage: bb stats
+
+Shows which layer caught how much traffic: manual bans, blocklists, DHT nodes, nodes learned from
+detected flows, the payload signatures (sig_match=yes) and the flows from traffic inspection, plus
+the size of the learned set and the age of the DHT cache."
