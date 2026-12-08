@@ -862,6 +862,7 @@ All notable changes to this project are documented in this section. The format i
 #### Fixed
 
 - The iptables `dht` set no longer stops at 65536 entries (it follows `list_maxelem`).
+- CI: `tests/matrix/suite.sh` reports every failed test as an error annotation, and the slice 11 tests no longer hang with `ncat` (Rocky Linux), where `-w` is only a connect timeout.
 
 ### [0.1.0] - 2026-11-10
 
