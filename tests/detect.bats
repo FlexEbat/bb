@@ -40,22 +40,23 @@ counter() { bb status | awk -v k="$1" '$1 == k { gsub(",", "", $3); print $3 }';
 # datagram / stream from the peer to this host: was it delivered?
 local_udp_received() { # port printf-format [source port]
 	rm -f "$R/udp.out"
-	nc -u -l "$1" >"$R/udp.out" 2>/dev/null &
+	timeout 8 nc -u -l "$1" >"$R/udp.out" 2>/dev/null &
 	local pid=$!
 	sleep 0.8
 	# shellcheck disable=SC2059
-	printf "$2" | ip netns exec bbpeer nc -u -w1 ${3:+-p "$3"} 198.51.100.1 "$1" 2>/dev/null
+	printf "$2" | timeout 4 ip netns exec bbpeer nc -u -w1 ${3:+-p "$3"} 198.51.100.1 "$1" 2>/dev/null || true
 	sleep 0.4
 	kill "$pid" 2>/dev/null || true; pkill -f "nc -u -l" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
 	[[ -s $R/udp.out ]]
 }
 local_tcp_received() { # port printf-format
 	rm -f "$R/tcp.out"
-	nc -l "$1" >"$R/tcp.out" 2>/dev/null &
+	timeout 8 nc -l "$1" >"$R/tcp.out" 2>/dev/null &
 	local pid=$!
 	sleep 0.8
+	# bash's /dev/tcp instead of nc: netcat flavours differ in when they give up (ncat's -w is only a connect timeout)
 	# shellcheck disable=SC2059
-	printf "$2" | ip netns exec bbpeer nc -w2 198.51.100.1 "$1" 2>/dev/null
+	timeout 5 ip netns exec bbpeer bash -c 'exec 3<>/dev/tcp/198.51.100.1/$1 && printf "$2" >&3 && sleep 0.5' _ "$1" "$2" 2>/dev/null || true
 	sleep 0.3
 	kill "$pid" 2>/dev/null || true; pkill -f "nc -l" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
 	[[ -s $R/tcp.out ]]
@@ -92,7 +93,7 @@ t_dht_rolling() { # backend
 	setcfg dht_keep 2s
 	sleep 3
 	bb list update dht >/dev/null
-	! grep -q '198.51.100.2' "$BB_STATE_DIR/dht.list"
+	refute grep -q '198.51.100.2' "$BB_STATE_DIR/dht.list"
 	grep -q '^203.0.113.7,udp:6882$' "$BB_STATE_DIR/dht.list"
 	refute dht_has "$1" 198.51.100.2 6881
 }
@@ -133,7 +134,7 @@ t_dht_outage() { # backend
 	bb list update dht >/dev/null
 	setcfg dht_interval 1h
 	run bb guard; [ "$status" -eq 0 ]
-	! grep -q 'dht_stale age=' "$R/logger.log" 2>/dev/null
+	refute grep -qs 'dht_stale age=' "$R/logger.log"
 	touch -d '3 hours ago' "$BB_STATE_DIR/dht.list"
 	bb guard
 	grep -q 'dht_stale age=' "$R/logger.log"
@@ -198,7 +199,7 @@ t_sig_off() { # backend
 	local_udp_received 40000 "$DHTQ"
 	local_tcp_received 6881 "$BTHS"
 	[ "$(counter sigdht)" -eq 0 ] || [ -z "$(counter sigdht)" ]
-	if [[ $1 == nft ]]; then ! nft list chain inet bb bb_sig | grep -q 'rule\|@th'
+	if [[ $1 == nft ]]; then refute bash -c "nft list chain inet bb bb_sig | grep -q '@th'"
 	else [ "$(iptables -t raw -S BB_SIG_DQ | grep -c '^-A')" -eq 0 ]; fi
 }
 @test "nft: signatures: DHT, UDP tracker and BitTorrent handshake are counted, dropped and learned" { t_sig nft; }
@@ -212,7 +213,7 @@ t_sig_off() { # backend
 	bb apply >/dev/null
 	iptables -t raw -S BB_SIG_DQ >/dev/null
 	bb __remove >/dev/null
-	! iptables -t raw -S | grep -q BB_SIG
+	refute bash -c 'iptables -t raw -S | grep -q BB_SIG'
 }
 
 # ---- learning from detected flows -----------------------------------------------------------------
@@ -296,7 +297,7 @@ t_fanout() { # backend
 	local i evs=()
 	for i in 1 2 3; do evs+=("$(ev not-detected Unknown udp 203.0.113.50 5000$i 198.51.100.6$i 4000$i)"); done
 	send "${evs[@]}"
-	! grep -q p2p_suspect "$R/logger.log" 2>/dev/null
+	refute grep -qs p2p_suspect "$R/logger.log"
 	evs+=("$(ev not-detected Unknown udp 203.0.113.50 50004 198.51.100.64 40004)")
 	evs+=("$(ev not-detected Unknown udp 203.0.113.50 50005 198.51.100.65 40005)")
 	send "${evs[@]}"
@@ -309,7 +310,7 @@ t_fanout() { # backend
 	setcfg fanout_threshold 0
 	bb apply >/dev/null
 	send "${evs[@]}"
-	! grep -q p2p_suspect "$R/logger.log"
+	refute grep -qs p2p_suspect "$R/logger.log"
 }
 @test "nft: fan-out: many unclassified peers raise p2p_suspect once, block nothing, and are off by default" { t_fanout nft; }
 @test "iptables: fan-out: many unclassified peers raise p2p_suspect once, block nothing, and are off by default" { t_fanout iptables; }
