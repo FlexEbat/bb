@@ -104,6 +104,7 @@ Usage: bb COMMAND [options]       (add --help to any command)
   apply                       rebuild the rules from the configuration
   status                      backend, mode, set sizes, counters
   stats                       which detection layer caught how much
+  rep ADDRESS...              how the reputation engine sees an address
   mode monitor|block          switch mode (block --confirm N reverts if not confirmed)
   ban IP|NET [--ttl 7d]       manual ban        unban IP|NET   remove a ban
   ban list                    show the manual bans
@@ -143,9 +144,14 @@ Exempts an address or network from blocking. --rm removes the exemption. 'list' 
 MSG[help_lang]="Usage: bb lang [en|ru]
 
 Shows or changes the interface language."
-MSG[help_list]="Usage: bb list [add NAME URL|FILE [--sha256 HEX] | update [NAME|dht] | rm NAME]
+MSG[help_list]="Usage: bb list [add NAME URL|FILE [options] | preset [add NAME...|all [--key KEY]] | update [--force] [NAME|dht] | rm NAME]
 
-Without arguments shows the configured lists. Only https:// sources are accepted."
+Without arguments shows the configured lists. Only https:// sources are accepted.
+Options of add: --sha256 HEX, --format auto|dshield|spamhaus-json|threatfox-csv, --compress zip,
+--weight 1-100 (default 10), --group NAME (lists of one group count once), --refresh DURATION (do not
+download more often), --allow-empty (a feed that may be empty), --secret (hide the URL in listings).
+'bb list preset' shows the ready-made threat feeds; 'preset add all' adds them (ThreatFox needs --key).
+An address is blocked when the weights of the groups that list it add up to rep_threshold (default 10)."
 
 MSG[err_check_failed]="the self-check failed:"
 MSG[err_install_failed]="installation failed; the rules were not changed"
@@ -403,3 +409,36 @@ MSG[help_stats]="Usage: bb stats
 Shows which layer caught how much traffic: manual bans, blocklists, DHT nodes, nodes learned from
 detected flows, the payload signatures (sig_match=yes) and the flows from traffic inspection, plus
 the size of the learned set and the age of the DHT cache."
+
+# threat feeds: presets, reputation, refresh
+MSG[warn_list_unzip]="list %s needs unzip (or bsdtar) to unpack its download"
+MSG[warn_list_format]="list %s: the download is not in the expected format; the existing set was kept"
+MSG[list_skipped]="List %s is not due yet (%s left of its refresh interval); 'bb list update --force' updates it now."
+MSG[preset_line]="%-16s weight %-3s group %-10s refresh %-4s %s"
+MSG[preset_exists]="List %s already exists (left as it is)."
+MSG[err_no_preset]="unknown preset '%s' (see 'bb list preset')"
+MSG[err_need_key]="ThreatFox needs your abuse.ch Auth-Key (free at https://auth.abuse.ch/): bb list preset add threatfox --key KEY"
+MSG[err_bad_list_opt]="invalid value for --%s"
+MSG[preset_n_spamhaus-drop]="Spamhaus DROP (IPv4): hijacked and criminal networks; at most one download a day"
+MSG[preset_n_spamhaus-dropv6]="Spamhaus DROP (IPv6)"
+MSG[preset_n_dshield]="DShield: the top attacking /24 networks (SANS ISC)"
+MSG[preset_n_feodo]="abuse.ch Feodo Tracker botnet C2 addresses; the feed is empty while the botnets are down"
+MSG[preset_n_et-compromised]="Emerging Threats: compromised hosts"
+MSG[preset_n_et-block]="Emerging Threats Block-IPs (a mix of Spamhaus, DShield and Feodo)"
+MSG[preset_n_firehol-level1]="FireHOL level 1 (a mix of Spamhaus, DShield, Feodo and unallocated space)"
+MSG[preset_n_firehol-level2]="FireHOL level 2: attackers of the last 48 hours (blocklist.de, GreenSnow, DShield)"
+MSG[preset_n_threatfox]="abuse.ch ThreatFox: IP:port indicators of the last 6 months; needs --key"
+MSG[rep_head]="Reputation of %s:"
+MSG[rep_hit]="  listed in %-16s as %-24s (weight %s, group %s)"
+MSG[rep_score]="  score %s (blocked from %s)"
+MSG[rep_v_block]="  verdict: blocked"
+MSG[rep_v_below]="  verdict: listed, but the score is below the threshold; not blocked"
+MSG[rep_v_none]="  verdict: not listed"
+MSG[rep_v_allowed]="  verdict: allowlisted (%s); never blocked"
+MSG[stats_feeds_title]="Feeds (blocked from a score of %s; each group counts once, with its best weight):"
+MSG[stats_feed]="  %-16s entries %-8s weight %-3s group %-10s updated %s"
+MSG[help_rep]="Usage: bb rep ADDRESS...
+
+Shows how the reputation engine sees an address: the lists that contain it (also as part of a network),
+their weights and groups, the resulting score, and whether it is blocked. An allowlisted address is never
+blocked, whatever its score."
