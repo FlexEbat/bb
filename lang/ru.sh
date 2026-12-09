@@ -103,6 +103,7 @@ MSG[help_main]="bb - лёгкий блокировщик BitTorrent, DHT и чё
   apply                       пересобрать правила из конфигурации
   status                      бэкенд, режим, размеры наборов, счётчики
   stats                       какой уровень обнаружения сколько поймал
+  rep АДРЕС...                как движок репутации видит адрес
   mode monitor|block          сменить режим (block --confirm N откатится без подтверждения)
   ban IP|СЕТЬ [--ttl 7d]      ручная блокировка   unban IP|СЕТЬ   снять блокировку
   ban list                    показать ручные блокировки
@@ -142,9 +143,14 @@ MSG[help_allow]="Использование: bb allow IP|СЕТЬ [--rm] | bb al
 MSG[help_lang]="Использование: bb lang [en|ru]
 
 Показывает или меняет язык интерфейса."
-MSG[help_list]="Использование: bb list [add ИМЯ URL|ФАЙЛ [--sha256 HEX] | update [ИМЯ|dht] | rm ИМЯ]
+MSG[help_list]="Использование: bb list [add ИМЯ URL|ФАЙЛ [параметры] | preset [add ИМЯ...|all [--key КЛЮЧ]] | update [--force] [ИМЯ|dht] | rm ИМЯ]
 
-Без аргументов показывает настроенные списки. Принимаются только источники https://."
+Без аргументов показывает настроенные списки. Принимаются только источники https://.
+Параметры add: --sha256 HEX, --format auto|dshield|spamhaus-json|threatfox-csv, --compress zip,
+--weight 1-100 (по умолчанию 10), --group ИМЯ (списки одной группы считаются один раз), --refresh СРОК
+(не скачивать чаще), --allow-empty (фид, который может быть пустым), --secret (скрывать URL в выводе).
+'bb list preset' показывает готовые источники угроз; 'preset add all' добавляет их (для ThreatFox нужен --key).
+Адрес блокируется, когда веса групп, в которые он входит, дают в сумме rep_threshold (по умолчанию 10)."
 
 MSG[err_check_failed]="самопроверка не пройдена:"
 MSG[err_install_failed]="установка не удалась; правила не изменены"
@@ -403,3 +409,36 @@ MSG[help_stats]="Использование: bb stats
 Показывает, какой уровень сколько трафика поймал: ручные блокировки, чёрные списки, DHT-узлы, узлы,
 выученные из обнаруженных потоков, сигнатуры по содержимому (sig_match=yes) и потоки от анализа
 трафика, а также размер набора выученных узлов и возраст кэша DHT."
+
+# threat feeds: presets, reputation, refresh
+MSG[warn_list_unzip]="для списка %s нужен unzip (или bsdtar), чтобы распаковать загрузку"
+MSG[warn_list_format]="список %s: загрузка не в ожидаемом формате; прежний набор сохранён"
+MSG[list_skipped]="Список %s пока не пора обновлять (до конца интервала: %s); 'bb list update --force' обновит его сейчас."
+MSG[preset_line]="%-16s вес %-3s группа %-10s обновление %-4s %s"
+MSG[preset_exists]="Список %s уже есть (оставлен как есть)."
+MSG[err_no_preset]="неизвестный пресет «%s» (см. 'bb list preset')"
+MSG[err_need_key]="для ThreatFox нужен ваш Auth-Key от abuse.ch (бесплатно: https://auth.abuse.ch/): bb list preset add threatfox --key КЛЮЧ"
+MSG[err_bad_list_opt]="недопустимое значение для --%s"
+MSG[preset_n_spamhaus-drop]="Spamhaus DROP (IPv4): угнанные и преступные сети; не чаще раза в сутки"
+MSG[preset_n_spamhaus-dropv6]="Spamhaus DROP (IPv6)"
+MSG[preset_n_dshield]="DShield: самые активные атакующие сети /24 (SANS ISC)"
+MSG[preset_n_feodo]="abuse.ch Feodo Tracker: адреса управляющих серверов ботнетов; фид пуст, пока ботнеты не работают"
+MSG[preset_n_et-compromised]="Emerging Threats: скомпрометированные узлы"
+MSG[preset_n_et-block]="Emerging Threats Block-IPs (смесь Spamhaus, DShield и Feodo)"
+MSG[preset_n_firehol-level1]="FireHOL level 1 (смесь Spamhaus, DShield, Feodo и нераспределённого пространства)"
+MSG[preset_n_firehol-level2]="FireHOL level 2: атакующие за последние 48 часов (blocklist.de, GreenSnow, DShield)"
+MSG[preset_n_threatfox]="abuse.ch ThreatFox: индикаторы IP:порт за 6 месяцев; нужен --key"
+MSG[rep_head]="Репутация %s:"
+MSG[rep_hit]="  есть в списке %-16s как %-24s (вес %s, группа %s)"
+MSG[rep_score]="  оценка %s (блокируется от %s)"
+MSG[rep_v_block]="  вывод: блокируется"
+MSG[rep_v_below]="  вывод: в списках есть, но оценка ниже порога; не блокируется"
+MSG[rep_v_none]="  вывод: в списках нет"
+MSG[rep_v_allowed]="  вывод: в белом списке (%s); не блокируется никогда"
+MSG[stats_feeds_title]="Источники (блокировка от оценки %s; каждая группа считается один раз, по лучшему весу):"
+MSG[stats_feed]="  %-16s записей %-8s вес %-3s группа %-10s обновлён %s"
+MSG[help_rep]="Использование: bb rep АДРЕС...
+
+Показывает, как движок репутации видит адрес: списки, в которых он есть (в том числе как часть сети),
+их веса и группы, итоговую оценку и блокируется ли он. Адрес из белого списка не блокируется никогда,
+какой бы ни была оценка."

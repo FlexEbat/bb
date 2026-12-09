@@ -1,11 +1,12 @@
 # bb — a lightweight CLI blocker for BitTorrent, DHT and blocklists
 
-**Version: v3** (2026-12-08)
+**Version: v4** (2026-12-09)
 
 **Status: under development.** Progress is tracked per slice in section 17; intentional differences between the code and this text are in section 18.
 
 Changelog:
 
+- v4 (2026-12-09): slice 12 and its subsection in section 7 (threat feeds, reputation engine, presets, refresh and schedule).
 - v3 (2026-12-08): section 19 (branches and releases) and section 20 (the changelog, which no longer has a file of its own); slice 11 (current DHT lists and wider detection) and its sections in 6.4, 7, 12, 15.
 - v2 (2026-11-05): section 17 rewritten as slices with a status that is checked against the tests; new section 18, the deviation register; `bb uninstall` removes everything `bb` installed or configured, including the packages it added (sections 10, 11, 13, 16); verified facts about the nDPId event stream (sections 6.4, 11).
 - v1: the first version of the specification.
@@ -181,6 +182,33 @@ List file format: one entry per line (IP or CIDR), lines starting with `#` and e
 List sanitizing: private and special-purpose ranges (RFC 1918, 100.64.0.0/10, loopback, link-local, ULA `fc00::/7`) are removed from external lists unless `strip_private=no`. This keeps container and cluster networks from being blocked.
 
 Entries broader than /8 (IPv4) or /16 (IPv6) are rejected, so that one bad line cannot block everything (see D-005).
+
+### Threat feeds and the reputation engine (S12)
+
+Seven components, all inside `bb`: the **collector** (`fetch_source`: https only, size limit, optional sha256, `unzip` for zipped exports), the **parsers** (`format` of a list: `auto`, `dshield`, `spamhaus-json`, `threatfox-csv`; everything ends as one address or CIDR per line and goes through `net.awk`), the **normalizer** (validation, private ranges removed, duplicates removed per list; across lists in the engine), the **reputation engine**, the **whitelist** (the allowlist), the **firewall integration** (the `list` sets of both backends) and the **scheduler** (`bb-update.timer`, `update_schedule`, per-list `refresh`).
+
+- **Reputation.** Every list has a `weight` (1-100, default 10) and a `group` (default: its own name). An address is scored by the groups that list it, each group once with its best weight, and the groups add up. It is blocked from `rep_threshold` (default 10). With the defaults every list alone is enough, which is the old behaviour. Lists of one group, or derived from each other, never confirm one another.
+- **Aggregation.** The engine takes all list caches and the allowlist, turns IPv4 entries into ranges and sweeps over them: overlapping, nested and adjacent networks of all lists collapse into the fewest CIDRs, and only ranges that reach the threshold remain. IPv6 entries are compared as written (no range arithmetic); `bb rep` still finds an address inside an IPv6 prefix.
+- **Whitelist.** Allowlisted addresses and networks are subtracted from the result before the sets are loaded (a network is split around them); the allowlist keeps its precedence in the rules as well.
+- **`bb rep ADDRESS...`** shows the lists that contain an address (also as part of a network), their weights and groups, the score and the verdict (blocked, below the threshold, not listed, allowlisted). `bb stats` lists the feeds with entries, weight, group and age.
+- **Feeds that may be empty.** `--allow-empty` accepts a download without entries and skips the shrink check (Feodo Tracker's feeds are empty while its botnets are taken down). Nothing at all (zero bytes), or text without a single address, is still an outage or a changed format and is rejected. A parser that finds data lines but understands none of them rejects the download for every `format`.
+- **Scheduler.** `refresh` is a minimum interval between downloads of a list (the sources ask for it: Spamhaus at most once a day, DShield not more than hourly); `bb list update` skips lists that are not due, `--force` or an explicit name updates anyway. `update_schedule` is the `OnCalendar=` of `bb-update.timer`.
+- **Secrets.** A list with `secret='yes'` (ThreatFox: the Auth-Key is part of the URL) is shown by its host only, its file is `0600`, and neither warnings nor the log carry the URL.
+
+**Presets** (`bb list preset`, `bb list preset add NAME...|all`; an existing list is not overwritten):
+
+| Preset | Source | Weight | Group | Refresh |
+|---|---|---|---|---|
+| `spamhaus-drop`, `spamhaus-dropv6` | `https://www.spamhaus.org/drop/drop_v4.json`, `drop_v6.json` | 10 | `spamhaus` | 24h |
+| `dshield` | `https://feeds.dshield.org/block.txt` (top 20 attacking /24 networks) | 6 | `dshield` | 6h |
+| `feodo` | `https://feodotracker.abuse.ch/downloads/ipblocklist_recommended.txt` (`--allow-empty`) | 10 | `feodo` | 1h |
+| `et-compromised` | `https://rules.emergingthreats.net/blockrules/compromised-ips.txt` | 5 | `et` | 12h |
+| `et-block` | `https://rules.emergingthreats.net/fwrules/emerging-Block-IPs.txt` | 4 | `mix` | 12h |
+| `firehol-level1` | FireHOL `firehol_level1.netset` | 4 | `mix` | 24h |
+| `firehol-level2` | FireHOL `firehol_level2.netset` | 5 | `firehol2` | 24h |
+| `threatfox` | `https://threatfox-api.abuse.ch/v2/files/exports/KEY/full.csv.zip` (`--key KEY`, `--file NAME`) | 5 | `threatfox` | 6h |
+
+Facts about the sources that the defaults rest on (checked in December 2026): Spamhaus publishes DROP as JSON and asks for credit and for at most one download a day; DShield's `block.txt` is the only DShield list meant for blocking (its "top 100" feeds are not); the Feodo Tracker datasets are currently empty after the Emotet and Operation Endgame takedowns; ThreatFox needs a free personal Auth-Key in the URL and expires IOCs after six months, so only `full.csv.zip` is known to exist (other file names of the export are shown only to logged-in users) and the parser finds its columns by the header; Emerging Threats Block-IPs and FireHOL level 1 are themselves mixes of Spamhaus DROP, DShield and Feodo (level 1 adds unallocated address space), so they have their own group and a weight below the threshold. The weights are defaults to tune, not verdicts: with them DShield (6) needs one more independent group, while Spamhaus DROP and Feodo (10) block alone. Two lists that are fed by the same upstream under different groups still confirm each other: group them yourself.
 
 ### DHT nodes: sources, memory, freshness (S11)
 
@@ -409,7 +437,7 @@ Installation: `apt-get install -y <packages>` and `dnf install -y <packages>`. I
 | `/var/lib/bb/` | list cache, copy of dynamic flows, notification queue, integration networks, `manifest` (what `bb` installed, for `bb uninstall`) |
 | `/var/backups/bb/` | rule backups (`iptables-save` for the chain or `nft list table`, ipset dump) |
 
-Main `bb.conf` parameters: `lang` (`en` or `ru`, chosen at install), `backend` (detected at install), `install_backend`, `mode`, `ipv6`, `hook_priority` (-310, nft only), `list_maxelem` (1048576), `flow_ttl` (24h), `flow_maxelem` (262144), `flow_dedup` (600), `max_event_size` (1048576), `min_list_ratio` (50), `strip_private` (yes), `integrations` (auto), `guard_interval`, `confirm_timeout` (60), `flow_rate_limit`, `dht_interval` (6h), `dht_keep` (7d), `learn` (yes), `learn_ttl` (6h), `sig_match` (no), `fanout_threshold` (0 = off), `notify_*` (section 9, including `notify_lang`). Files: `dht.nodes` (bootstrap hosts), `dht.sources` (remote node lists), `/var/lib/bb/dht.seen` (nodes with the time they were last seen).
+Main `bb.conf` parameters: `lang` (`en` or `ru`, chosen at install), `backend` (detected at install), `install_backend`, `mode`, `ipv6`, `hook_priority` (-310, nft only), `list_maxelem` (1048576), `flow_ttl` (24h), `flow_maxelem` (262144), `flow_dedup` (600), `max_event_size` (1048576), `min_list_ratio` (50), `strip_private` (yes), `integrations` (auto), `guard_interval`, `confirm_timeout` (60), `flow_rate_limit`, `dht_interval` (6h), `dht_keep` (7d), `learn` (yes), `learn_ttl` (6h), `sig_match` (no), `fanout_threshold` (0 = off), `rep_threshold` (10), `update_schedule` (`daily`, a systemd calendar expression), `threatfox_min_confidence` (75), `notify_*` (section 9, including `notify_lang`). Files: `dht.nodes` (bootstrap hosts), `dht.sources` (remote node lists), `/var/lib/bb/dht.seen` (nodes with the time they were last seen).
 
 The configuration consists of `KEY='value'` lines, is read by a strict parser (no `source`), is written atomically (`.new` → `mv`) and has mode 0600.
 
@@ -511,7 +539,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 
 - The cited tests are checked by `tests/check-spec.sh` (also part of `make test`): the file must exist, the test name part must be in it, a `[x]` criterion without a test fails, and the status table below must equal the one computed from the criteria. The table is never edited by hand: run `tests/check-spec.sh --table`.
 - Where the implementation deliberately differs from this file, the difference is recorded in the deviation register (section 18) and not left implicit.
-- Stages: 1. core (S1); 2. lists (S2, S3); 3. installation, notifications, integrations (S4, S5, S6); 4. dynamic layer (S7); 5. machine-readable output and logs (S8); 6. test matrix (S9); 7. documentation and release (S10); 8. current DHT lists and wider detection (S11).
+- Stages: 1. core (S1); 2. lists (S2, S3); 3. installation, notifications, integrations (S4, S5, S6); 4. dynamic layer (S7); 5. machine-readable output and logs (S8); 6. test matrix (S9); 7. documentation and release (S10); 8. current DHT lists and wider detection (S11); 9. threat feeds and the reputation engine (S12).
 
 | Slice | Title | Status | Criteria |
 |---|---|---|---|
@@ -526,6 +554,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 | S9 | Test matrix and CI | partial | 3/7 |
 | S10 | Documentation and release | done | 4/4 |
 | S11 | Current DHT lists and wider detection | done | 16/16 |
+| S12 | Threat feeds and the reputation engine | done | 19/19 |
 
 ---
 
@@ -809,6 +838,38 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 
 **Not to do:** crawling the DHT; blocking on the fan-out heuristic; resolving host names found in remote lists.
 
+### Slice 12: Threat feeds and the reputation engine
+
+**Files:** `src/bb`, `lang/*.sh`, `tests/feeds.bats`, `tests/matrix/deps.sh`.
+
+**What it does:** the free threat feeds (Spamhaus DROP, DShield, Feodo Tracker, ThreatFox, Emerging Threats, FireHOL) as presets with parsers for their formats; a reputation engine that scores addresses across sources, collapses duplicates and overlaps, and subtracts the allowlist; refresh intervals and a configurable schedule.
+
+**Acceptance criteria:**
+
+1. [x] **S12.1** DShield `block.txt` (start, end, prefix) becomes networks. (tests/feeds.bats: parser: DShield block.txt)
+2. [x] **S12.2** Spamhaus DROP JSON, IPv4 and IPv6, with its metadata line ignored. (tests/feeds.bats: parser: Spamhaus DROP JSON)
+3. [x] **S12.3** ThreatFox CSV: `ip:port` rows above the confidence limit, domains and URLs ignored. (tests/feeds.bats: parser: ThreatFox CSV takes)
+4. [x] **S12.4** The ThreatFox export is read zipped. (tests/feeds.bats: parser: ThreatFox export zipped)
+5. [x] **S12.5** A feed whose format changed is rejected and the old set stays. (tests/feeds.bats: parser: a feed whose format changed)
+6. [x] **S12.6** `--allow-empty` accepts an empty feed, also after it had entries. (tests/feeds.bats: feed: --allow-empty accepts a feed)
+7. [x] **S12.7** `--allow-empty` does not hide an outage or a changed format. (tests/feeds.bats: feed: --allow-empty does not hide)
+8. [x] **S12.8** Weights add up per group, the threshold decides, the sets follow, on both backends. (tests/feeds.bats: reputation: weights add up per group)
+9. [x] **S12.9** Lists of one group confirm nothing; `bb rep` shows how the score came about. (tests/feeds.bats: reputation: lists of one group confirm nothing)
+10. [x] **S12.10** Duplicate, nested and adjacent networks of all lists collapse. (tests/feeds.bats: aggregation: duplicates, nested and adjacent)
+11. [x] **S12.11** An allowlisted address is cut out of the blocked network. (tests/feeds.bats: whitelist: an allowlisted address is cut out)
+12. [x] **S12.12** IPv6 entries are scored and found inside their prefix. (tests/feeds.bats: reputation: IPv6 entries are scored)
+13. [x] **S12.13** The reputation decides what is dropped in real traffic; the allowlist wins. (tests/feeds.bats: firewall: the reputation decides what is dropped)
+14. [x] **S12.14** The presets are offered and `add all` leaves out ThreatFox without a key. (tests/feeds.bats: presets: all feeds are offered)
+15. [x] **S12.15** The ThreatFox key is required, kept private, never shown or logged. (tests/feeds.bats: presets: the ThreatFox key is required)
+16. [x] **S12.16** Bad list options are refused, good ones stored. (tests/feeds.bats: lists: bad options are refused)
+17. [x] **S12.17** A list is not downloaded again before its refresh interval; `--force` and a name do. (tests/feeds.bats: scheduler: a list is not downloaded again)
+18. [x] **S12.18** The update timer follows `update_schedule`; a bad value is reported. (tests/feeds.bats: scheduler: the update timer follows update_schedule)
+19. [x] **S12.19** `bb stats` lists the feeds; the report is translated. (tests/feeds.bats: stats: the feeds are listed)
+
+**Tests:** `tests/feeds.bats`.
+
+**Not to do:** querying the feeds' APIs; blocking on DShield's "top 100" lists; storing a ThreatFox key anywhere but the list file.
+
 ---
 
 ## 18. Deviation register
@@ -854,6 +915,9 @@ All notable changes to this project are documented in this section. The format i
 - Learned nodes: the endpoints of detected flows and tracker-like host names go into a `learn` set with a timeout.
 - Optional payload signatures (`sig_match=yes`): DHT queries and replies, UDP tracker connect, BitTorrent TCP handshake, on both backends.
 - Optional fan-out alert (`fanout_threshold`) and the `p2p_suspect` event; `bb stats` shows which layer caught how much.
+- Presets for Spamhaus DROP (JSON), DShield, Feodo Tracker, ThreatFox, Emerging Threats and FireHOL (`bb list preset`), parsers for their formats (`--format dshield|spamhaus-json|threatfox-csv`, `--compress zip`), feeds that may be empty (`--allow-empty`) and secret URLs (`--secret`).
+- A reputation engine: list weights and groups, `rep_threshold`, aggregation of all lists into the fewest CIDRs, the allowlist subtracted, `bb rep ADDRESS` and the feeds in `bb stats`.
+- `refresh` per list, `bb list update --force` and `update_schedule` for the timer.
 
 #### Changed
 

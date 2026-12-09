@@ -12,6 +12,7 @@ Status: under development
 - **Payload signatures (opt-in, `sig_match=yes`):** DHT queries/replies, UDP tracker connects and the BitTorrent TCP handshake are matched in the kernel; they cost CPU on inspected packets, so try them in monitor mode first.
 - **Fan-out alert (opt-in, `fanout_threshold=N`):** notifies (`p2p_suspect`) when one host reaches N peers with unclassified traffic within a minute; it never blocks.
 - `bb stats` shows which layer caught how much.
+- **Threat feeds and reputation:** `bb list preset add all` adds Spamhaus DROP, DShield, Feodo Tracker, Emerging Threats and FireHOL (ThreatFox with `--key YOUR-ABUSE.CH-KEY`). Every list has a weight and a group; an address is blocked when the groups that list it add up to `rep_threshold` (10), duplicates and overlaps of all lists collapse into the fewest networks, allowlisted addresses are cut out, and `bb rep ADDRESS` explains the verdict. Lists refresh on their own `refresh` interval, on the schedule `update_schedule` (default daily).
 - **Tracker lists:** `bb` ships no tracker list of its own. Add one as an ordinary list (`bb list add`); tracker URLs such as `udp://host:port/announce` are reduced to the host, resolved, and blocked together with your other lists.
 - **Manual bans and allowlist:** ban with an optional TTL; allowlisted addresses are never blocked.
 - **Optional DPI layer:** [nDPId](https://github.com/utoni/nDPId) detects BitTorrent flows and a small bash listener (parsing events with `jq`) adds them to a set with a TTL.
