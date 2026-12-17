@@ -909,6 +909,8 @@ All notable changes to this project are documented in this section. The format i
 
 ### [Unreleased]
 
+### [0.2.0] - 2026-12-09
+
 #### Added
 
 - DHT lists that stay current: remote node lists in `dht.sources`, nodes remembered for `dht_keep`, a refresh every `dht_interval` (`bb-dht.timer`), a `dht_stale` alert from the guard and the cache age in `bb status`.
