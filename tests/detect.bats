@@ -202,6 +202,32 @@ t_sig_off() { # backend
 	if [[ $1 == nft ]]; then refute bash -c "nft list chain inet bb bb_sig | grep -q '@th'"
 	else [ "$(iptables -t raw -S BB_SIG_DQ | grep -c '^-A')" -eq 0 ]; fi
 }
+ANN='GET /announce?info_hash=abcdefghij&peer_id=-XX0001-123456789012 HTTP/1.1\r\nHost: tracker.example\r\n\r\n'
+WEB='GET /index.html HTTP/1.1\r\nHost: www.example\r\n\r\n'
+t_sig_http() { # backend: an HTTP tracker announce to port 80 (S12)
+	ready "$1"
+	# without sig_match nothing is inspected
+	local_tcp_received 80 "$ANN"
+	[ "$(counter sigtrk)" -eq 0 ] || [ -z "$(counter sigtrk)" ]
+	setcfg sig_match yes
+	bb apply >/dev/null
+	# monitor mode: delivered and counted; an ordinary web request is not counted
+	local_tcp_received 80 "$WEB"
+	[ "$(counter sigtrk)" -eq 0 ] || [ -z "$(counter sigtrk)" ]
+	local_tcp_received 80 "$ANN"
+	[ "$(counter sigtrk)" -ge 1 ]
+	[ "$(bb show flows | grep -c '^  ')" -eq 0 ]
+	# block mode: the announce is dropped and its flow remembered; the web server is not learned
+	setcfg mode block
+	bb apply >/dev/null
+	refute local_tcp_received 80 "$ANN"
+	[ "$(bb show flows | grep -c '^  ')" -ge 1 ]
+	refute learn_has "$1" 4 198.51.100.1 tcp 80
+	# ordinary web traffic to the same port still passes
+	local_tcp_received 80 "$WEB"
+}
+@test "nft: signatures: an HTTP tracker announce to port 80 is counted and dropped, web traffic is not" { t_sig_http nft; }
+@test "iptables: signatures: an HTTP tracker announce to port 80 is counted and dropped, web traffic is not" { t_sig_http iptables; }
 @test "nft: signatures: DHT, UDP tracker and BitTorrent handshake are counted, dropped and learned" { t_sig nft; }
 @test "iptables: signatures: DHT, UDP tracker and BitTorrent handshake are counted, dropped and learned" { t_sig iptables; }
 @test "nft: signatures: nothing is inspected unless sig_match=yes" { t_sig_off nft; }
