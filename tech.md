@@ -914,6 +914,8 @@ All notable changes to this project are documented in this section. The format i
 
 ### [Unreleased]
 
+### [0.3.0] - 2026-12-19
+
 #### Added
 
 - With `sig_match=yes`, an HTTP tracker announce (`GET /announce?info_hash=...`) to port 80 is detected by its payload and counted as `sigtrk`; in `block` mode its flow is dropped. Other web traffic to port 80 is still not inspected.
