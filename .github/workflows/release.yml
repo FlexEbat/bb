@@ -24,4 +24,9 @@ jobs:
         run: |
           v=${GITHUB_REF_NAME#v}
           notes=$(awk -v v="$v" '$0 ~ "^### \\[" v "\\]" { on = 1; next } on && /^##/ && !/^####/ { exit } on' tech.md)
+          # a published release and its checksums are never replaced: re-pushing a tag must not fail the run
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; its assets are left as published."
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" dist/* --title "bb $v" --notes "$notes"
