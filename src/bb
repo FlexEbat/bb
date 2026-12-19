@@ -560,8 +560,8 @@ ipt_port_match() { # multiport expression for the DHT rule, or nothing
 # Signature matching (sig_match=yes): the first packets of a flow, matched on their payload.
 # Every signature jumps to a small chain of its own, so that the expensive payload match runs once;
 # in block mode the chain records the flow (and the remote node) and drops, in monitor mode it counts.
-IPT_SIG_CHAINS="BB_SIG_DQ BB_SIG_DR BB_SIG_TR BB_SIG_BT"
-ipt_sig_cat() { case $1 in BB_SIG_TR) printf 'sigtrk\n' ;; BB_SIG_BT) printf 'sigbt\n' ;; *) printf 'sigdht\n' ;; esac; }
+IPT_SIG_CHAINS="BB_SIG_DQ BB_SIG_DR BB_SIG_TR BB_SIG_HT BB_SIG_BT"
+ipt_sig_cat() { case $1 in BB_SIG_TR | BB_SIG_HT) printf 'sigtrk\n' ;; BB_SIG_BT) printf 'sigbt\n' ;; *) printf 'sigdht\n' ;; esac; }
 
 ipt_sig_chain_rules() { # chain fam
 	local c=$1 f=$2 cat ttl lttl
@@ -591,6 +591,8 @@ ipt_sig_rules() { # fam: the jump rules (only with sig_match=yes) and the chains
 	printf -- '-A BB_FILTER -p udp %s -m string --algo bm --from %d --to %d --hex-string "|64313a7264323a696432303a|" -j BB_SIG_DR\n' "$ex" "$udp" "$((udp + 12))"
 	printf -- '-A BB_FILTER -p udp %s -m string --algo bm --from %d --to %d --hex-string "|0000041727101980|" -j BB_SIG_TR\n' "$ex" "$udp" "$((udp + 8))"
 	printf -- '-A BB_FILTER -p tcp %s -m string --algo bm --from %d --to %d --hex-string "|13426974546f7272656e742070726f746f636f6c|" -j BB_SIG_BT\n' "$ex" "$tcp" "$((tcp + 40))"
+	# an HTTP tracker announce ("GET /announce?in(fo_hash=)") to port 80, the only web port that is inspected, and only at the start of a request
+	printf -- '-A BB_FILTER -p tcp --dport 80 -m string --algo bm --from %d --to %d --hex-string "|474554202f616e6e6f756e63653f696e|" -j BB_SIG_HT\n' "$tcp" "$((tcp + 28))"
 	for c in $IPT_SIG_CHAINS; do ipt_sig_chain_rules "$c" "$f"; done
 }
 
@@ -872,6 +874,11 @@ nft_sig_chain() {
 	local f
 	printf 'flush chain inet bb bb_sig\n'
 	[[ ${CFG[sig_match]} == yes ]] || return 0
+	# an HTTP tracker announce to port 80 is matched before the web ports are skipped; it records the flow, not the web server
+	for f in $(fw_families); do
+		nft_sig_emit sigtrk "$f" "meta l4proto tcp th dport 80 @th,160,128 0x474554202f616e6e6f756e63653f696e"
+		nft_sig_emit sigtrk "$f" "meta l4proto tcp th dport 80 @th,256,128 0x474554202f616e6e6f756e63653f696e"
+	done
 	printf 'add rule inet bb bb_sig meta l4proto { tcp, udp } th sport { 53, 80, 443, 853 } return\n'
 	printf 'add rule inet bb bb_sig meta l4proto { tcp, udp } th dport { 53, 80, 443, 853 } return\n'
 	for f in $(fw_families); do

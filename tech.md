@@ -1,11 +1,12 @@
 # bb — a lightweight CLI blocker for BitTorrent, DHT and blocklists
 
-**Version: v4** (2026-12-09)
+**Version: v5** (2026-12-19)
 
 **Status: under development.** Progress is tracked per slice in section 17; intentional differences between the code and this text are in section 18.
 
 Changelog:
 
+- v5 (2026-12-19): the HTTP tracker announce signature (section 6.4, criterion S11.17) and the limitation it narrows in section 15.
 - v4 (2026-12-09): slice 12 and its subsection in section 7 (threat feeds, reputation engine, presets, refresh and schedule).
 - v3 (2026-12-08): section 19 (branches and releases) and section 20 (the changelog, which no longer has a file of its own); slice 11 (current DHT lists and wider detection) and its sections in 6.4, 7, 12, 15.
 - v2 (2026-11-05): section 17 rewritten as slices with a status that is checked against the tests; new section 18, the deviation register; `bb uninstall` removes everything `bb` installed or configured, including the packages it added (sections 10, 11, 13, 16); verified facts about the nDPId event stream (sections 6.4, 11).
@@ -220,6 +221,8 @@ Facts about the sources that the defaults rest on (checked in December 2026): Sp
 ### Payload signatures (S11)
 
 With `sig_match=yes` (default `no`) the first packets of a flow are matched on their payload, in the kernel, on ports other than 53, 80, 443 and 853: a DHT query (`d1:ad2:id20:`) or reply (`d1:rd2:id20:`) over UDP, a UDP tracker connect request (magic `0x41727101980`, 16 bytes) and the BitTorrent handshake over TCP (`\x13BitTorrent protocol`, at a TCP header of 20 or 32 bytes). They come after the set lookups, so known flows and nodes are dropped without a payload scan. In `block` mode a match drops the packet, records the flow in `flow` and the queried or answering node in `learn`; in `monitor` mode it only counts and logs. The counters are `sigdht`, `sigtrk` and `sigbt` (`bb stats`). The iptables backend uses `xt_string` and one small chain per signature (`BB_SIG_*`); the nft backend uses raw payload expressions in the chain `bb_sig`.
+
+One signature also looks at port 80, the only web port that is inspected: an HTTP tracker announce, a request that begins with `GET /announce?in` (as in `GET /announce?info_hash=`), sent to port 80. It is counted under `sigtrk`; in `block` mode it drops the packet and records the flow in `flow`, but the server is not learned, because a web port is never learned (S11.11). The request must start at the first byte of the payload, so announces with another path (private trackers with a passkey in the path) are not matched.
 
 ### Several interfaces
 
@@ -488,6 +491,7 @@ Levers: a port BPF filter for nDPId and disabling analysis on interfaces where i
 - encrypted and obfuscated BitTorrent (non-standard ports) is detected less reliably;
 - tracker and DHT node lists cover only known addresses: a client with a peer cache, magnet links or PEX bypasses them (learned nodes and signatures narrow this, they do not close it);
 - payload signatures see only unencrypted DHT and handshakes: protocol encryption (MSE), uTP and a TCP header with unusual options are not matched; a signature costs CPU on every inspected packet, hence the opt-in `sig_match`;
+- an HTTP tracker announce is matched only when the request starts with `GET /announce?in` and goes to port 80: other paths, other ports, HTTPS announces and announces split over several packets are not;
 - the fan-out alert is a heuristic and only notifies;
 - overly broad blocklists (CDNs, hosting) cause false positives, hence the monitor mode, the allowlist and private-range sanitizing;
 - eBPF-based CNIs in k8s may bypass netfilter (section 8.2);
@@ -553,7 +557,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 | S8 | Machine-readable output and logs | done | 3/3 |
 | S9 | Test matrix and CI | partial | 3/7 |
 | S10 | Documentation and release | done | 4/4 |
-| S11 | Current DHT lists and wider detection | done | 16/16 |
+| S11 | Current DHT lists and wider detection | done | 17/17 |
 | S12 | Threat feeds and the reputation engine | done | 19/19 |
 
 ---
@@ -833,6 +837,7 @@ The work is split into vertical slices, done in order. A slice is closed when ev
 14. [x] **S11.14** Tracker-like host names on non-web ports are learned. (tests/detect.bats: learn: tracker-like host names)
 15. [x] **S11.15** Many unclassified peers raise `p2p_suspect` once, block nothing, and the alert is off by default. (tests/detect.bats: fan-out: many unclassified peers)
 16. [x] **S11.16** `bb stats` shows every layer, the learned set and the DHT cache, in both languages. (tests/detect.bats: stats: shows every layer)
+17. [x] **S11.17** An HTTP tracker announce to port 80 is counted in monitor mode, dropped in block mode with its flow remembered and its server not learned, and ordinary web requests to port 80 are not touched. (tests/detect.bats: signatures: an HTTP tracker announce to port 80)
 
 **Tests:** `tests/detect.bats`.
 
@@ -908,6 +913,10 @@ A deviation is a place where the implementation deliberately does something othe
 All notable changes to this project are documented in this section. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html). The revisions of this specification itself are listed at the top of the file.
 
 ### [Unreleased]
+
+#### Added
+
+- With `sig_match=yes`, an HTTP tracker announce (`GET /announce?info_hash=...`) to port 80 is detected by its payload and counted as `sigtrk`; in `block` mode its flow is dropped. Other web traffic to port 80 is still not inspected.
 
 ### [0.2.0] - 2026-12-09
 
